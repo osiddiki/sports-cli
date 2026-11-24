@@ -1,4 +1,5 @@
 import concurrent.futures
+import re
 import unittest
 import urllib.parse
 from types import SimpleNamespace
@@ -467,17 +468,27 @@ class EncryptedMediaTest(unittest.TestCase):
 
     def test_render_emits_the_key_then_the_map_before_the_first_segment(self):
         timeline = merge.Timeline()
-        timeline.commit(0, merge.Segment(0, 'https://e/0.ts', 2.0), False, 'k0')
-        timeline.key_iv = '0xAB'
-        lines = timeline.render(lambda key: f'{key}.ts', key_url='http://127.0.0.1:1/resource/r',
+        timeline.commit(0, merge.Segment(0, 'https://e/0.ts', 2.0), False, 'k0',
+                        key_url='http://127.0.0.1:1/resource/r', key_iv='0xAB')
+        lines = timeline.render(lambda key: f'{key}.ts',
                                 init_url='http://127.0.0.1:1/init/i').splitlines()
         self.assertEqual(lines[5:9], ['#EXT-X-KEY:METHOD=AES-128,URI="http://127.0.0.1:1/resource/r",IV=0xAB',
                                       '#EXT-X-MAP:URI="http://127.0.0.1:1/init/i"', '#EXTINF:2.000,', 'k0.ts'])
-        timeline.key_iv = None
-        self.assertNotIn(',IV=', timeline.render(lambda key: key, key_url='http://127.0.0.1:1/resource/r'))
         plain = merge.Timeline()
         plain.commit(0, merge.Segment(0, 'https://e/0.ts', 2.0), False, 'k0')
         self.assertNotIn('#EXT-X-KEY', plain.render(lambda key: key))
+
+    def test_a_source_switch_that_changes_the_key_tags_each_segment(self):
+        timeline = merge.Timeline()
+        timeline.commit(0, merge.Segment(0, 'https://e/0.ts', 2.0), False, 'k0',
+                        key_url='http://relay/resource/a', key_iv='0x01')
+        timeline.commit(1, merge.Segment(0, 'https://e/1.ts', 2.0), True, 'k1',
+                        key_url='http://relay/resource/b')
+        timeline.commit(1, merge.Segment(1, 'https://e/2.ts', 2.0), False, 'k2')
+        lines = [line for line in timeline.render(lambda key: key).splitlines() if line.startswith('#EXT-X-KEY')]
+        self.assertEqual(lines, ['#EXT-X-KEY:METHOD=AES-128,URI="http://relay/resource/a",IV=0x01',
+                                 '#EXT-X-KEY:METHOD=AES-128,URI="http://relay/resource/b"',
+                                 '#EXT-X-KEY:METHOD=NONE'])
 
 
 class RelayEncryptionTest(unittest.TestCase):
@@ -536,16 +547,20 @@ class RelayEncryptionTest(unittest.TestCase):
 
 class MergedEncryptionTest(unittest.TestCase):
     @staticmethod
-    def media_playlist(key, iv):
+    def media_playlist(key, iv, prefix):
         return ('#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n'
                 f'#EXT-X-KEY:METHOD=AES-128,URI="{key}",IV={iv}\n#EXT-X-MAP:URI="init.mp4"\n' +
-                ''.join(f'#EXTINF:2,\nseg-{n:03d}.ts\n' for n in range(6))).encode()
+                ''.join(f'#EXTINF:2,\n{prefix}-seg-{n:03d}.ts\n' for n in range(6))).encode()
 
     def fetch(self, url, *args, **kwargs):
         if url.endswith('key.bin'): return b'k' * 16
         if url.endswith('init.mp4'): return b'init'
-        if url.endswith('.m3u8'): return self.media_playlist('key.bin', '0xAB' if 'primary' in url else '0xCD')
-        return ts_with_pts(int(url[-6:-3]) * 180000)
+        if url.endswith('.m3u8'):
+            primary = 'primary' in url
+            return self.media_playlist('key.bin', '0xAB' if primary else '0xCD', 'p' if primary else 'b')
+        # The backup's clock runs a minute ahead, so a switch needs no replay alignment.
+        offset = 0 if 'p-seg' in url else 60
+        return ts_with_pts((int(re.search(r'seg-(\d+)', url).group(1)) + offset) * 180000)
 
     def test_merged_renders_the_active_sources_key_and_init(self):
         server = relay.Relay()
@@ -564,7 +579,9 @@ class MergedEncryptionTest(unittest.TestCase):
                 self.assertIn(f'#EXT-X-KEY:METHOD=AES-128,URI="{primary["key_url"]}",IV=0xAB', manifest)
                 self.assertIn(f'#EXT-X-MAP:URI="{primary["init_url"]}"', manifest)
                 session.active = 1
+                for _ in range(2): session.pump()
                 switched = session.playlist().decode()
+                self.assertIn(f'#EXT-X-KEY:METHOD=AES-128,URI="{primary["key_url"]}",IV=0xAB', switched)
                 self.assertIn(f'#EXT-X-KEY:METHOD=AES-128,URI="{session.sources[1]["key_url"]}",IV=0xCD', switched)
                 with patch.object(relay, '_download', side_effect=self.fetch):
                     self.assertEqual(server.get(urllib.parse.urlsplit(primary['key_url']).path)[0], b'k' * 16)
@@ -576,8 +593,8 @@ class MergedEncryptionTest(unittest.TestCase):
         def fetch(url, *args, **kwargs):
             if url.endswith('key.bin'): raise relay.urllib.error.URLError('key unavailable')
             if url.endswith('init.mp4'): return b'init'
-            if url.endswith('.m3u8'): return self.media_playlist('key.bin', '0xAB')
-            return ts_with_pts(int(url[-6:-3]) * 180000)
+            if url.endswith('.m3u8'): return self.media_playlist('key.bin', '0xAB', 'p')
+            return ts_with_pts(int(re.search(r'seg-(\d+)', url).group(1)) * 180000)
         try:
             with patch.object(relay, '_download', side_effect=fetch), patch.object(relay.Merged, 'start'):
                 url, usable = server.add_merged([('https://primary.example/live.m3u8', {})], minimum=1)

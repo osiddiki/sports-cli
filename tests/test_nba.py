@@ -142,7 +142,7 @@ https://stream.example/non-event.m3u8
                 return {'streams':[{'streams':[{'name':'Lakers vs Clippers', 'starts_at':int(self.start.timestamp()),
                     'iframe':'https://example.com/embed/game', 'source_tag':'Home'}]}]}
             raise OSError('unavailable')
-        with patch.object(nba, 'request', side_effect=fetch), patch.object(nba, 'monster_feeds', return_value=[]), patch.object(nba, 'directory_feeds', return_value=[]), patch.object(nba, 'ntv_feeds', return_value=[]), patch.object(nba, 'roxie_feeds', return_value=[]):
+        with patch.object(nba, 'request', side_effect=fetch), patch.object(nba, 'monster_feeds', return_value=[]), patch.object(nba, 'directory_feeds', return_value=[]), patch.object(nba, 'ntv_feeds', return_value=[]), patch.object(nba, 'roxie_feeds', return_value=[]), patch.object(nba, 'sportsbite_feeds', return_value=[]):
             feeds, errors = nba.fetch_feeds(self.game, {})
         self.assertEqual(len(feeds), 1)
         self.assertTrue(errors[0].startswith('StreamFree:'))
@@ -155,7 +155,7 @@ https://stream.example/non-event.m3u8
         monster = [nba.Feed('NBA Monster', 'Server 1', url='https://monster.example/1.m3u8', kind='direct')]
         with patch.object(nba, 'request', side_effect=fetch), patch.object(nba, 'monster_feeds', return_value=monster), \
                 patch.object(nba, 'directory_feeds', return_value=[]), patch.object(nba, 'ntv_feeds', return_value=[]), \
-                patch.object(nba, 'roxie_feeds', return_value=[]):
+                patch.object(nba, 'roxie_feeds', return_value=[]), patch.object(nba, 'sportsbite_feeds', return_value=[]):
             feeds, errors = nba.fetch_feeds(self.game, {})
         self.assertEqual([feed.source for feed in feeds], ['NBA Monster'])
         self.assertTrue(any(error.startswith('PPV:') for error in errors))
@@ -280,6 +280,26 @@ https://stream.example/non-event.m3u8
             ('Lakers vs Clippers', 'hd', 'https://sportsbite.org/selfhost/play/s-aaaaaaaa'),
             ('ESPN', 'backup', 'https://sportsbite.org/247/espn2mx')])
         self.assertEqual(fetch.call_args[0][0], providers.SPORTSBITE + '/api/forestgump/matches')
+
+    def test_sportsbite_skips_matches_that_already_finished(self):
+        def event(title, start, finished):
+            return {'title':title, 'start':start.strftime('%Y-%m-%dT%H:%M:%S.000Z'),
+                    'is_finished':finished, 'is_live':not finished,
+                    'streams':[{'name':'Feed', 'quality':'FHD', 'stream_group':'hd',
+                                'manifest_url':'https://sportsbite.org/selfhost/embed/s-aaaaaaaa'}]}
+        data = {'days':[{'events':[event('Lakers vs Clippers', self.start, True),
+                                   event('Lakers vs Clippers', self.start, False)]}]}
+        with patch.object(providers, 'fetch_json', return_value=data):
+            entries = providers.sportsbite_entries(self.game, nba.title_matches)
+        self.assertEqual(len(entries), 1)
+
+    def test_identical_streams_from_two_providers_are_one_row(self):
+        first = nba.Feed('NTV', 'ESPN', url='https://example.com/a.m3u8', kind='direct')
+        again = nba.Feed('SportsBite', 'ESPN', url='https://example.com/a.m3u8', kind='direct')
+        other = nba.Feed('SportsBite', 'ESPN 2', url='https://example.com/b.m3u8', kind='direct')
+        referer = nba.Feed('NTV', 'ESPN', url='https://example.com/a.m3u8', kind='direct',
+                           headers={'Referer':'https://ntv.st/'})
+        self.assertEqual(nba.same_stream_once([first, again, other, referer]), [first, other, referer])
 
     def test_sportsbite_feeds_carry_the_headers_the_host_checks(self):
         entries = [{'name':'Lakers vs Clippers', 'quality':'FHD', 'group':'hd',

@@ -91,6 +91,8 @@ def sportsbite_entries(game, title_matches):
             except ValueError:
                 continue
             if abs((start - game.start).total_seconds()) > 6 * 3600: continue
+            # A finished match keeps listing its mirrors for a while, and they no longer play.
+            if event.get('is_finished') and not event.get('is_live'): continue
             if not title_matches(str(event.get('title', '')), game): continue
             for stream in event.get('streams', []) or []:
                 if not isinstance(stream, dict): continue

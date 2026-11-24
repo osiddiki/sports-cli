@@ -211,17 +211,15 @@ class Timeline:
 
     end_pts = None
 
-    key_iv = None
-
     def needs_alignment(self, index, plan):
         """True when this plan starts on another source without a shared name or clock."""
         if not plan or self.last is None or index == self.last_source or self.end_pts is None: return False
         return bool(plan[0][1])
 
-    def commit(self, index, segment, discontinuity, key, pts=None):
+    def commit(self, index, segment, discontinuity, key, pts=None, key_url=None, key_iv=None):
         self.end_pts = (pts + round(segment.duration * 90000)) % (1 << 33) if pts is not None else None
         discontinuity = discontinuity or self.gap; self.gap = False
-        self.entries.append((self.next_seq, key, segment.duration, bool(discontinuity and self.entries)))
+        self.entries.append((self.next_seq, key, segment.duration, bool(discontinuity and self.entries), key_url, key_iv))
         self.next_seq += 1
         self.cursor[index], self.last, self.last_source = segment.seq, segment, index
         while len(self.entries) > self.keep:
@@ -230,7 +228,7 @@ class Timeline:
     def keys(self):
         return {entry[1] for entry in self.entries}
 
-    def render(self, segment_url, key_url=None, init_url=None):
+    def render(self, segment_url, init_url=None):
         shown = self.entries[-self.window:]
         if not shown: raise ValueError('no verified segments yet')
         hidden = self.entries[:len(self.entries) - len(shown)]
@@ -238,12 +236,22 @@ class Timeline:
                  f'#EXT-X-TARGETDURATION:{max(1, math.ceil(max(e[2] for e in shown)))}',
                  f'#EXT-X-MEDIA-SEQUENCE:{shown[0][0]}',
                  f'#EXT-X-DISCONTINUITY-SEQUENCE:{self.dropped_discontinuities + sum(e[3] for e in hidden)}']
-        if key_url is not None:
+        if shown[0][4]:
             # The key rule precedes EXT-X-MAP so an encrypted init section is covered by it.
-            lines.append(f'#EXT-X-KEY:METHOD=AES-128,URI="{key_url}"' + (f',IV={self.key_iv}' if self.key_iv else ''))
+            lines.append(self.key_line(shown[0]))
         if init_url is not None: lines.append(f'#EXT-X-MAP:URI="{init_url}"')
-        for _, key, duration, discontinuity in shown:
+        rendered_key = shown[0][4]
+        for entry in shown:
+            _, key, duration, discontinuity, key_url, _ = entry
+            # A switch between sources can change the key, so each segment names its own.
+            if key_url != rendered_key:
+                lines.append(self.key_line(entry) if key_url else '#EXT-X-KEY:METHOD=NONE')
+                rendered_key = key_url
             if discontinuity: lines.append('#EXT-X-DISCONTINUITY')
             lines.append(f'#EXTINF:{duration:.3f},')
             lines.append(segment_url(key))
         return '\n'.join(lines) + '\n'
+
+    @staticmethod
+    def key_line(entry):
+        return f'#EXT-X-KEY:METHOD=AES-128,URI="{entry[4]}"' + (f',IV={entry[5]}' if entry[5] else '')

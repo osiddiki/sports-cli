@@ -242,7 +242,6 @@ class Merged:
         self.active = 0
         self.timeline = merge.Timeline()
         self.cache = {}; self.cache_bytes = 0
-        self.key_state = (None, None)  # key and init URLs the timeline last rendered
         self.lock = threading.Condition()
         self.stopped = threading.Event()
         self.requested = time.monotonic()
@@ -505,7 +504,8 @@ class Merged:
                 return False
             key = f'{self.timeline.next_seq}'
             with self.lock:
-                self.timeline.commit(self.active, segment, discontinuity, key, merge.first_pts(data))
+                self.timeline.commit(self.active, segment, discontinuity, key, merge.first_pts(data),
+                                     source['key_url'], source['key_iv'])
                 self.cache[key] = data; self.cache_bytes += len(data)
                 history = self.rewind
                 if history is not None and not history.add(self.timeline.next_seq - 1, key,
@@ -534,11 +534,8 @@ class Merged:
                 if self.timeline.entries and time.monotonic() > deadline - 12: break
                 self.lock.wait(.25)
             source = self.sources[self.active]
-            state = (source['key_url'], source['init_url'])
-            if state != self.key_state:
-                self.key_state = state; self.timeline.key_iv = source['key_iv']
             return self.timeline.render(lambda key: f'{self.relay.base}/m/{self.sid}/{key}.ts',
-                                        key_url=source['key_url'], init_url=source['init_url']).encode()
+                                        init_url=source['init_url']).encode()
 
     def rewind_playlist(self, mode):
         with self.lock:
@@ -721,7 +718,7 @@ class Relay:
                 except OSError:
                     return False
                 history.discontinuities_evicted = session.timeline.dropped_discontinuities
-                for sequence, key, duration, discontinuity in session.timeline.entries:
+                for sequence, key, duration, discontinuity, *_ in session.timeline.entries:
                     data = session.cache.get(key)
                     if data is None or not history.add(sequence, key, duration, discontinuity, data):
                         history.close()

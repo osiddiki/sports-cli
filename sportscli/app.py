@@ -774,7 +774,19 @@ def fetch_feeds(game, config):
                 out.extend(future.result())
             except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as e:
                 errors.append(f'{name}: {type(e).__name__}')
-    return out, errors
+    return same_stream_once(out), errors
+
+
+def same_stream_once(feeds):
+    """One row per stream. Two providers sometimes list the same link; that is one check and one choice."""
+    seen, unique = set(), []
+    for feed in feeds:
+        if feed.url:
+            identity = (feed.url, feed.side, tuple(sorted(feed.headers.items())))
+            if identity in seen: continue
+            seen.add(identity)
+        unique.append(feed)
+    return unique
 
 
 def channel_side(channel, game):
