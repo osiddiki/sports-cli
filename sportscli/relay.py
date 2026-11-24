@@ -19,6 +19,7 @@ import urllib.error
 import zlib
 
 from . import merge
+from .live_rewind import RewindBuffer
 
 UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'
 MAX_SEGMENT = 24 * 1024 * 1024
@@ -235,10 +236,13 @@ class Merged:
         # Each source: page URL, headers, resolved media playlist URL, last playlist, health.
         self.sources = [{'url':url, 'headers':headers or {}, 'media':None, 'playlist':None,
                          'advanced':time.monotonic(), 'newest':None, 'failures':0,
-                         'pace':[], 'lagging':None, 'up':None, 'checked':None} for url, headers in sources]
+                         'pace':[], 'lagging':None, 'up':None, 'checked':None,
+                         'key_url':None, 'key_iv':None, 'key_source':None,
+                         'init_url':None, 'init_source':None} for url, headers in sources]
         self.active = 0
         self.timeline = merge.Timeline()
         self.cache = {}; self.cache_bytes = 0
+        self.key_state = (None, None)  # key and init URLs the timeline last rendered
         self.lock = threading.Condition()
         self.stopped = threading.Event()
         self.requested = time.monotonic()
@@ -250,6 +254,7 @@ class Merged:
         self.exact = set()  # sources whose timestamps matched the chosen source's, so switching back is exact
         self.kept = list(range(len(sources)))  # which of the offered sources survived prepare, in order
         self.loader = concurrent.futures.ThreadPoolExecutor(max_workers=len(sources))
+        self.rewind = None
 
     def fetch(self, url, headers, timeout, limit=MAX_SEGMENT, attempts=2):
         if url.startswith(self.relay.base + '/'):
@@ -275,7 +280,35 @@ class Merged:
         newest = playlist.segments[-1].seq if playlist.segments else None
         if newest != source['newest']: source['advanced'] = time.monotonic(); source['newest'] = newest
         source['playlist'] = playlist; source['failures'] = 0; source['checked'] = time.monotonic()
+        self.register(index, url, playlist)
         return playlist
+
+    def register(self, index, url, playlist):
+        """Point this source's key and init section at the relay, once each."""
+        source = self.sources[index]
+        key = playlist.key or {}
+        uri = key.get('URI')
+        source['key_url'] = self.resource(urllib.parse.urljoin(url, uri) if uri else None, source, '/resource/', 'key')
+        source['key_iv'] = key.get('IV')
+        source['init_url'] = self.resource(playlist.init, source, '/init/', 'init')
+        if index == self.active and (playlist.key or playlist.init):
+            self.disable_rewind()
+
+    def resource(self, target, source, route, kind):
+        """Local URL for a key or init section, or None when it cannot be fetched.
+
+        A key that cannot be read would leave the player with an undecryptable
+        playlist, so a failure falls back to the source's plain output."""
+        if not target: return None
+        if source[kind + '_source'] == target: return source[kind + '_url']
+        referer = source['headers'].get('Referer')
+        try: _download(target, referer, timeout=10, limit=8 * 1024 * 1024)
+        except (OSError, ValueError, urllib.error.URLError):
+            source[kind + '_source'], source[kind + '_url'] = None, None
+            return None
+        source[kind + '_source'] = target
+        source[kind + '_url'] = self.relay.base + route + self.relay.keep(self.sid, target, referer)
+        return source[kind + '_url']
 
     def healthy(self, index):
         source = self.sources[index]; playlist = source['playlist']
@@ -345,7 +378,16 @@ class Merged:
             self.requested = time.monotonic(); self.error = None
             self.thread = threading.Thread(target=self.run, daemon=True); self.thread.start()
 
-    def stop(self): self.stopped.set(); self.loader.shutdown(wait=False)
+    def stop(self):
+        self.stopped.set()
+        self.disable_rewind()
+        self.loader.shutdown(wait=False)
+
+    def disable_rewind(self):
+        with self.lock:
+            history, self.rewind = self.rewind, None
+        if history is not None:
+            history.close()
 
     def switch(self, reason):
         now = time.monotonic()
@@ -381,7 +423,7 @@ class Merged:
 
     def run(self):
         while not self.stopped.is_set():
-            if time.monotonic() - self.requested > self.IDLE: return
+            if self.rewind is None and time.monotonic() - self.requested > self.IDLE: return
             started = time.monotonic()
             self.refresh()
             self.steer()
@@ -465,6 +507,11 @@ class Merged:
             with self.lock:
                 self.timeline.commit(self.active, segment, discontinuity, key, merge.first_pts(data))
                 self.cache[key] = data; self.cache_bytes += len(data)
+                history = self.rewind
+                if history is not None and not history.add(self.timeline.next_seq - 1, key,
+                                                           segment.duration, self.timeline.entries[-1][3], data):
+                    self.rewind = None
+                    history.close()
                 self.failed = {}
                 keep = self.timeline.keys()
                 for old in [k for k in self.cache if k not in keep]:
@@ -486,12 +533,28 @@ class Merged:
             while len(self.timeline.entries) < min(3, self.timeline.start) and time.monotonic() < deadline:
                 if self.timeline.entries and time.monotonic() > deadline - 12: break
                 self.lock.wait(.25)
-            return self.timeline.render(lambda key: f'{self.relay.base}/m/{self.sid}/{key}.ts').encode()
+            source = self.sources[self.active]
+            state = (source['key_url'], source['init_url'])
+            if state != self.key_state:
+                self.key_state = state; self.timeline.key_iv = source['key_iv']
+            return self.timeline.render(lambda key: f'{self.relay.base}/m/{self.sid}/{key}.ts',
+                                        key_url=source['key_url'], init_url=source['init_url']).encode()
+
+    def rewind_playlist(self, mode):
+        with self.lock:
+            history = self.rewind
+        if history is None:
+            raise ValueError('rewind history unavailable')
+        self.requested = time.monotonic()
+        return history.playlist(lambda key: f'{self.relay.base}/m/{self.sid}/{key}.ts', mode).encode()
 
     def segment(self, key):
         self.requested = time.monotonic()
         with self.lock:
             data = self.cache.get(key)
+            history = self.rewind
+        if data is None and history is not None:
+            return history.segment(key)
         if data is None: raise ValueError('segment expired')
         return data
 
@@ -537,6 +600,25 @@ class Relay:
                                   'cached_until':0, 'kind':'streamfree', 'initial_playlist':initial_playlist}
         return self.base + '/playlist/' + sid + '.m3u8'
 
+    def keep(self, sid, target, referer):
+        """Remember a remote resource under a session-scoped key and return that key."""
+        key = hashlib.sha256((sid+target).encode()).hexdigest()[:32]
+        with self.lock:
+            if len(self.resources) > 4000: self.resources.clear()
+            self.resources[key] = (target, referer)
+        return key
+
+    def rewrite_uri(self, tag, route, sid, session, base):
+        """Point a tag's URI attribute at this relay; every other attribute is kept."""
+        marker = 'URI="'
+        start = tag.find(marker)
+        if start < 0: return tag
+        start += len(marker)
+        end = tag.find('"', start)
+        if end < 0: return tag
+        target = urllib.parse.urljoin(base, tag[start:end])
+        return tag[:start] + self.base + route + self.keep(sid, target, session['referer']) + tag[end:]
+
     def playlist_token(self, session):
         with session['token_lock']:
             if time.time() < session['expires']: return session['token']
@@ -580,16 +662,18 @@ class Relay:
                                 session['expires'] = 0
                         time.sleep(.2 * (attempt + 1))
             if not text.lstrip().startswith('#EXTM3U'): raise ValueError('invalid playlist')
-            if '#EXT-X-KEY:' in text and 'METHOD=NONE' not in text: raise ValueError('encrypted playlist is unsupported')
+            # Encrypted segments are not transport streams, so they skip the image unwrapper.
+            encrypted = any(line.startswith('#EXT-X-KEY:') and 'METHOD=NONE' not in line for line in text.splitlines())
             output = []
             for line in text.splitlines():
-                if line and not line.startswith('#'):
+                if line.startswith('#EXT-X-KEY:'):
+                    output.append(self.rewrite_uri(line, '/resource/', sid, session, src))
+                elif line.startswith('#EXT-X-MAP'):
+                    output.append(self.rewrite_uri(line, '/init/', sid, session, src))
+                elif line and not line.startswith('#'):
                     target = urllib.parse.urljoin(src, line.strip())
-                    key = hashlib.sha256((sid+target).encode()).hexdigest()[:32]
-                    with self.lock:
-                        if len(self.resources) > 4000: self.resources.clear()
-                        self.resources[key] = (target, session['referer'])
-                    output.append(self.base+'/segment/'+key+'.ts')
+                    route = '/raw/' if encrypted else '/segment/'
+                    output.append(self.base+route+self.keep(sid, target, session['referer'])+'.ts')
                 else: output.append(line)
             playlist = ('\n'.join(output)+'\n').encode()
             session['cached_playlist'] = playlist
@@ -601,10 +685,65 @@ class Relay:
         sid = secrets.token_urlsafe(18)
         session = Merged(self, sid, sources)
         usable = session.prepare()
-        if usable < max(1, minimum): return None, usable
+        if usable < max(1, minimum):
+            session.stop()
+            return None, usable
         with self.lock: self.merged[sid] = session
         session.start()
         return self.base + '/m/' + sid + '.m3u8', usable
+
+    def _merged_session(self, url):
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in ('http', 'https') or parsed.netloc != urllib.parse.urlsplit(self.base).netloc:
+            return None
+        prefix = urllib.parse.urlsplit(self.base).path.rstrip('/') + '/m/'
+        if not parsed.path.startswith(prefix) or not parsed.path.endswith('.m3u8'):
+            return None
+        sid = parsed.path[len(prefix):-len('.m3u8')]
+        session = self.merged.get(sid)
+        return (sid, session) if session is not None else None
+
+    def enable_rewind(self, url):
+        """Attach one bounded history to an existing plain merged live session."""
+        found = self._merged_session(url)
+        if not found:
+            return False
+        _, session = found
+        with session.lock:
+            if session.stopped.is_set() or not session.sources:
+                return False
+            source = session.sources[session.active]
+            if source['playlist'] is None or source['playlist'].key or source['playlist'].init:
+                return False
+            if session.rewind is None:
+                try:
+                    history = RewindBuffer()
+                except OSError:
+                    return False
+                history.discontinuities_evicted = session.timeline.dropped_discontinuities
+                for sequence, key, duration, discontinuity in session.timeline.entries:
+                    data = session.cache.get(key)
+                    if data is None or not history.add(sequence, key, duration, discontinuity, data):
+                        history.close()
+                        return False
+                session.rewind = history
+            session.requested = time.monotonic()
+        session.start()
+        return True
+
+    def discard_merged(self, url):
+        """Idempotently stop a local merged session and release its history."""
+        found = self._merged_session(url)
+        if not found:
+            return False
+        sid, session = found
+        with self.lock:
+            current = self.merged.get(sid)
+            if current is not session:
+                return False
+            del self.merged[sid]
+        session.stop()
+        return True
 
     def kept(self, merged_url):
         """Positions, among the sources offered to add_merged, of the ones a merged stream uses."""
@@ -621,6 +760,8 @@ class Relay:
                 return session.playlist(), 'application/vnd.apple.mpegurl'
             sid, _, key = name.partition('/')
             session = self.merged.get(sid)
+            if session and key in ('rewind.m3u8', 'oldest.m3u8'):
+                return session.rewind_playlist(key[:-5]), 'application/vnd.apple.mpegurl'
             if session and key.endswith('.ts'): return session.segment(key[:-3]), 'video/mp2t'
             raise ValueError('unknown segment')
         if path.startswith('/playlist/') and path.endswith('.m3u8'):
@@ -633,6 +774,15 @@ class Relay:
             resource = self.resources.get(key)
             if not resource: raise ValueError('unknown segment')
             return unwrap_segment(_download(*resource)), 'video/mp2t'
+        if path.startswith('/raw/') and path.endswith('.ts'):
+            resource = self.resources.get(path[len('/raw/'):-3])
+            if not resource: raise ValueError('unknown segment')
+            return _download(*resource), 'video/mp2t'
+        if path.startswith(('/resource/', '/init/')):
+            init = path.startswith('/init/')
+            resource = self.resources.get(path.split('/', 2)[2])
+            if not resource: raise ValueError('unknown resource')
+            return _download(*resource), 'video/mp4' if init else 'application/octet-stream'
         raise ValueError('unknown path')
 
     def close(self):

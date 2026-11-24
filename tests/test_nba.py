@@ -3,6 +3,7 @@ import os
 import pathlib
 import tempfile
 from types import SimpleNamespace
+from dataclasses import replace
 import unittest
 from unittest.mock import patch
 from sportscli import app as nba, providers, relay
@@ -36,6 +37,40 @@ class DiscoveryTests(unittest.TestCase):
         data = {'streams': [{'streams': [event(self.start), event(self.start + dt.timedelta(days=2))]}]}
         feeds = nba.ppv_feeds(data, self.game)
         self.assertEqual([(f.side, f.kind) for f in feeds], [('home', 'ppv'), ('away', 'ppv')])
+
+    def test_doms9_live_event_feeds_match_both_teams_and_keep_headers(self):
+        game = nba.Game('76', 'Philadelphia 76ers at Portland Trail Blazers', self.start,
+                        'Portland Trail Blazers', 'Philadelphia 76ers', 'Trail Blazers', '76ers',
+                        state='live')
+        playlist = '''#EXTM3U
+#EXTINF:-1 group-title="Live Events",Philadelphia 76ers vs Portland Trail Blazers (FAWA)
+#EXTVLCOPT:http-referrer=https://ref.example/
+#EXTVLCOPT:http-user-agent=fixture-agent
+https://stream.example/one.m3u8
+#EXTINF:-1 group-title="Live Events",Philadelphia 76ers vs Portland Trail Blazers duplicate
+#EXTVLCOPT:http-referrer=https://ref.example/
+#EXTVLCOPT:http-user-agent=fixture-agent
+https://stream.example/one.m3u8
+#EXTINF:-1 group-title="Live Events",Philadelphia 76ers vs Portland Trail Blazers (alternate)
+https://stream.example/two.m3u8
+#EXTINF:-1 group-title="Live Events",Philadelphia 76ers vs Chicago Bulls
+https://stream.example/wrong.m3u8
+#EXTINF:-1 group-title="Sports",Philadelphia 76ers vs Portland Trail Blazers
+https://stream.example/non-event.m3u8
+'''
+        with patch.object(nba.tv, 'fetch_text', return_value=playlist):
+            feeds = nba.doms9_feeds(game)
+        self.assertEqual([feed.url for feed in feeds], ['https://stream.example/one.m3u8', 'https://stream.example/two.m3u8'])
+        self.assertEqual(feeds[0].headers, {'Referer': 'https://ref.example/', 'User-Agent': 'fixture-agent'})
+        self.assertTrue(all(feed.source == 'doms9' and feed.kind == 'direct' for feed in feeds))
+
+    def test_doms9_task_is_only_added_for_live_nba_games(self):
+        live = nba.Game('live', 'Lakers at Clippers', self.start, 'Clippers', 'Lakers', 'Clippers', 'Lakers', state='live')
+        scheduled = replace(live, state='scheduled')
+        non_nba = replace(live, league='nfl', category='football')
+        self.assertIn('doms9', [name for name, _ in nba.feed_tasks(live, {})])
+        self.assertNotIn('doms9', [name for name, _ in nba.feed_tasks(scheduled, {})])
+        self.assertNotIn('doms9', [name for name, _ in nba.feed_tasks(non_nba, {})])
 
     def test_ppv_omits_expired_events(self):
         event = {'name':'Lakers vs Clippers', 'starts_at':int(self.start.timestamp()),
@@ -220,6 +255,39 @@ class DiscoveryTests(unittest.TestCase):
             feed, = nba.roxie_feeds(self.game)
         self.assertEqual((feed.source, feed.kind, feed.url), ('RoxieStreams', 'direct', entries[0]['url']))
         self.assertEqual(feed.headers, {'Referer':providers.ROXIE+'/', 'Origin':providers.ROXIE})
+
+    def test_sportsbite_builds_plain_playlists_from_embed_links(self):
+        self.assertEqual(providers.sportsbite_stream_url('https://sportsbite.org/selfhost/embed/s-1234abcd'),
+                         'https://sportsbite.org/selfhost/play/s-1234abcd')
+        self.assertEqual(providers.sportsbite_stream_url('https://sportsbite.org/247-embed/embed/espn2mx?emb=101'),
+                         'https://sportsbite.org/247/espn2mx')
+        self.assertEqual(providers.sportsbite_stream_url('https://example.com/other'), '')
+
+    def test_sportsbite_matches_the_event_and_puts_its_own_hls_first(self):
+        def event(title, start, streams):
+            return {'title':title, 'start':start.strftime('%Y-%m-%dT%H:%M:%S.000Z'), 'streams':streams}
+        own = {'name':'Lakers vs Clippers', 'quality':'FHD', 'stream_group':'hd',
+               'manifest_url':'https://sportsbite.org/selfhost/embed/s-aaaaaaaa'}
+        backup = {'name':'ESPN', 'quality':'HD', 'stream_group':'backup',
+                  'manifest_url':'https://sportsbite.org/247-embed/embed/espn2mx?emb=101'}
+        later = self.start + dt.timedelta(days=1)
+        data = {'days':[{'events':[event('Los Angeles Lakers vs LA Clippers', self.start, [backup, own, own]),
+                                   event('Lakers vs Clippers', later, [own]),
+                                   event('Lakers vs Bulls', self.start, [own])]}]}
+        with patch.object(providers, 'fetch_json', return_value=data) as fetch:
+            entries = providers.sportsbite_entries(self.game, nba.title_matches)
+        self.assertEqual([(e['name'], e['group'], e['url']) for e in entries], [
+            ('Lakers vs Clippers', 'hd', 'https://sportsbite.org/selfhost/play/s-aaaaaaaa'),
+            ('ESPN', 'backup', 'https://sportsbite.org/247/espn2mx')])
+        self.assertEqual(fetch.call_args[0][0], providers.SPORTSBITE + '/api/forestgump/matches')
+
+    def test_sportsbite_feeds_carry_the_headers_the_host_checks(self):
+        entries = [{'name':'Lakers vs Clippers', 'quality':'FHD', 'group':'hd',
+                    'url':'https://sportsbite.org/selfhost/play/s-aaaaaaaa'}]
+        with patch.object(providers, 'sportsbite_entries', return_value=entries):
+            feed, = nba.sportsbite_feeds(self.game)
+        self.assertEqual((feed.source, feed.kind, feed.url), ('SportsBite', 'direct', entries[0]['url']))
+        self.assertEqual(feed.headers, {'Referer':providers.SPORTSBITE+'/', 'Origin':providers.SPORTSBITE})
 
     def test_candidate_follows_iframes_and_finds_tokenized_player(self):
         pages = {
@@ -473,7 +541,7 @@ class DiscoveryTests(unittest.TestCase):
         self.assertNotIn(feeds[0], app.ranked_feeds())
         self.assertEqual(len(app.ranked_feeds()), nba.MIN_VISIBLE_SOURCES)
 
-    def test_sharper_sources_rank_first_and_smooth_breaks_ties(self):
+    def test_smooth_sources_rank_first_even_at_lower_resolution(self):
         app = nba.App(None, {})
         self.addCleanup(app.close)
         app.feed_generation = 1
@@ -484,9 +552,22 @@ class DiscoveryTests(unittest.TestCase):
         for feed, height, speed in ((laggy, 1080, 0.8), (smooth, 720, 3.5), (unmeasured, 1080, None)):
             app.auto_queue.put((1, feed, 'OK', height, speed))
         app.poll_auto_checks()
-        self.assertEqual(app.visible_feeds(), [unmeasured, laggy, smooth])
+        self.assertEqual(app.visible_feeds(), [smooth, unmeasured, laggy])
         self.assertEqual([nba.describe_feed(f, {'speed': app.auto_speeds.get(id(f))}, 'OK').check for f in app.visible_feeds()],
-                         ['OK', 'May lag', 'Smooth'])
+                         ['Smooth', 'OK', 'May lag'])
+
+    def test_backups_prefer_smooth_sources_on_the_same_broadcast(self):
+        app = nba.App(None, {})
+        self.addCleanup(app.close)
+        primary, slow, smooth, enough, away = [
+            nba.Feed('Source', name, side=side, url='https://example.com/' + name, kind='direct')
+            for name, side in (('primary', 'home'), ('slow', 'home'), ('smooth', 'home'),
+                               ('enough', 'home'), ('away', 'away'))
+        ]
+        app.feeds = [primary, slow, smooth, enough, away]
+        app.auto_checks = {id(feed): 'OK' for feed in app.feeds}
+        app.auto_speeds = {id(slow): 0.8, id(smooth): 3, id(enough): 1.5, id(away): 4}
+        self.assertEqual(app.backup_candidates(primary), [smooth, enough])
 
     def test_checked_sources_order_by_measured_resolution(self):
         app = nba.App(None, {})
@@ -523,6 +604,12 @@ class DiscoveryTests(unittest.TestCase):
         # 1080p60 dropped about 8 frames a second when decoded in software.
         self.assertIn('--hwdec=auto-safe', nba.mpv_command('https://example.com/a.m3u8'))
         self.assertIn('--mpv-hwdec=auto-safe', nba.iina_command('/usr/bin/iina-cli', 'https://example.com/a.m3u8'))
+
+    def test_players_keep_a_bounded_in_memory_back_buffer(self):
+        url = 'https://example.com/a.m3u8'
+        self.assertIn('--demuxer-max-back-bytes=128MiB', nba.mpv_command(url))
+        self.assertIn('--mpv-demuxer-max-back-bytes=128MiB', nba.iina_command('/usr/bin/iina-cli', url))
+        self.assertIn('--mpv-demuxer-max-back-bytes=128MiB', nba.celluloid_command('/usr/bin/celluloid', url))
 
     def test_missing_pieces_name_the_installer_command(self):
         app = nba.App.__new__(nba.App)
@@ -566,7 +653,8 @@ class DiscoveryTests(unittest.TestCase):
     def test_non_nba_categories_use_correct_directories_and_embeds(self):
         game = nba.Game('2','Charlotte FC vs CF Montréal',self.start,'Charlotte FC','CF Montréal',
                         'Charlotte FC','CF Montréal',league='mls',category='soccer')
-        self.assertEqual([name for name, _ in nba.feed_tasks(game,{})], ['StreamFree','PPV','NTV','RoxieStreams'])
+        self.assertEqual([name for name, _ in nba.feed_tasks(game, {})],
+                         ['StreamFree', 'PPV', 'NTV', 'SportsBite', 'RoxieStreams'])
         key = 'charlotte-vs-montreal'
         listing = {'streams':{'soccer':[{'name':'Charlotte vs Montreal','stream_key':key,
                                         'match_timestamp':int(self.start.timestamp())}]}}

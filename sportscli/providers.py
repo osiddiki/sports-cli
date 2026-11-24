@@ -1,5 +1,7 @@
 """Discover event listings and resolve selected public player pages without a browser."""
 from __future__ import annotations
+import datetime as dt
+import gzip
 import html
 import ipaddress
 import json
@@ -13,6 +15,7 @@ NBABITE = 'https://nbabite.st'
 MONSTER = 'https://nbamonster.com'
 SF_ROOT = 'https://streamfree.top'
 ROXIE = 'https://roxiestreams.su'
+SPORTSBITE = 'https://sportsbite.org'
 ROXIE_PAGES = {'nba':'nba', 'nhl':'nhl', 'mlb':'mlb', 'nfl':'nfl', 'ncaaf':'nfl', 'mls':'soccer', 'epl':'soccer',
                'laliga':'soccer', 'bundesliga':'soccer', 'seriea':'soccer', 'ligue1':'soccer', 'ligamx':'soccer', 'ucl':'soccer'}
 
@@ -49,6 +52,57 @@ def fetch_html(url, referer=None, limit=1_500_000, timeout=15):
         data = r.read(limit+1); final = r.url
     if len(data) > limit: raise ValueError('page too large')
     return data.decode('utf8','replace'), final
+
+
+def fetch_json(url, referer=None, limit=2_000_000, timeout=15):
+    """A public JSON document. Some providers gzip it even though no Accept-Encoding was sent."""
+    if not public_url(url): raise ValueError('invalid public URL')
+    headers = {'User-Agent': UA, 'Accept': 'application/json,*/*'}
+    if referer: headers['Referer'] = referer
+    opener = urllib.request.build_opener(PublicRedirect())
+    with opener.open(urllib.request.Request(url, headers=headers), timeout=timeout) as response:
+        data = response.read(limit + 1)
+    if len(data) > limit: raise ValueError('response too large')
+    if data[:2] == b'\x1f\x8b':
+        try: data = gzip.decompress(data)
+        except OSError: raise ValueError('invalid gzip response') from None
+    return json.loads(data.decode('utf8', 'replace'))
+
+
+def sportsbite_stream_url(manifest_url):
+    """SportsBite's embed links name their own HLS: /selfhost/embed/s-<id> and /247-embed/embed/<slug>."""
+    own = re.search(r'/selfhost/embed/(s-[A-Za-z0-9_-]+)', str(manifest_url))
+    if own: return f'{SPORTSBITE}/selfhost/play/{own.group(1)}'
+    channel = re.search(r'/247-embed/embed/([A-Za-z0-9_/-]+)', str(manifest_url))
+    if channel: return f'{SPORTSBITE}/247/{channel.group(1)}'
+    return ''
+
+
+def sportsbite_entries(game, title_matches):
+    """Live event streams from SportsBite's public match API, its own HLS before the channel mirrors."""
+    data = fetch_json(SPORTSBITE + '/api/forestgump/matches', SPORTSBITE + '/', timeout=10)
+    days = data.get('days', []) if isinstance(data, dict) else []
+    entries, seen = [], set()
+    for day in days if isinstance(days, list) else []:
+        for event in day.get('events', []) if isinstance(day, dict) else []:
+            if not isinstance(event, dict): continue
+            try:
+                start = dt.datetime.fromisoformat(str(event.get('start', '')).replace('Z', '+00:00'))
+            except ValueError:
+                continue
+            if abs((start - game.start).total_seconds()) > 6 * 3600: continue
+            if not title_matches(str(event.get('title', '')), game): continue
+            for stream in event.get('streams', []) or []:
+                if not isinstance(stream, dict): continue
+                url = sportsbite_stream_url(stream.get('manifest_url', ''))
+                if not url or url in seen: continue
+                seen.add(url)
+                entries.append({'name': ' '.join(str(stream.get('name') or stream.get('label') or 'Stream').split()),
+                                'quality': ' '.join(str(stream.get('quality') or '').split()),
+                                'group': str(stream.get('stream_group') or ''),
+                                'url': url})
+    entries.sort(key=lambda item: item['group'] != 'hd')
+    return entries
 
 
 def vidara_stream(page, player_url, *, timeout=15):

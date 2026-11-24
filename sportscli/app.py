@@ -58,6 +58,7 @@ REDZONE = 'redzone'  # the id of the NFL RedZone row on an NFL Sunday schedule
 SF = 'https://streamfree.top/streams'
 SF_ROOT = 'https://streamfree.top'
 NTV = 'https://ntv.st'
+DOMS9_EVENTS = 'https://raw.githubusercontent.com/doms9/iptv/default/M3U8/events.m3u8'
 RESOLVER = 'http://127.0.0.1:38765'
 CONFIG = pathlib.Path(os.environ.get('XDG_CONFIG_HOME', pathlib.Path.home() / '.config')) / 'nba-tui' / 'config.json'
 # The short code a row or a title shows for its league, where lists used to show a row number.
@@ -86,6 +87,7 @@ SETTING_NOTES = {
     'Ad detector': 'Spots ads on this computer. Installing it downloads about 150 MB.',
     'More sources (add-on)': 'The address of an optional add-on that lists more streams.',
     'Pay-per-view helper location': 'Where the optional pay-per-view helper lives. Leave it on standard.',
+    'Live rewind': 'Keeps up to 15 minutes of a supported live game for rewind in mpv.',
 }
 
 # Footers that the terminal and the remote front ends share.
@@ -128,6 +130,8 @@ HELP_LINES = [
     '  The video opens in its own window. Space pauses, m mutes,',
     '  f fills the screen, and q closes the video and comes back here.',
     '  Keep this window open while the video plays.',
+    '  With Live rewind on, Alt+r starts near 30 seconds behind live,',
+    '  Alt+Home starts at the oldest saved video, and Alt+l goes live.',
     '',
     'REPLAYS',
     '  Left and Right jump 10 seconds; with Shift, a minute.',
@@ -137,8 +141,8 @@ HELP_LINES = [
     '  i shows the stream link, u plays a link you paste, g ranks by past checks.',
     '',
     'SETTINGS',
-    '  Choose the video player, the backup source, ad muting, watching on your',
-    '  phone and add-ons.',
+    '  Choose the video player, the backup source, live rewind, ad muting,',
+    '  watching on your phone and add-ons.',
     '  Live lists hide finished games and sources that stopped working.',
 ]
 
@@ -263,6 +267,19 @@ class Feed:
     headers: dict = field(default_factory=dict)
     note: str = ''
     metadata: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ResolvedFallback:
+    feed: Feed
+    resolved: tuple[str, dict[str, str]] | RewindPlayback
+
+
+@dataclass(frozen=True)
+class RewindPlayback:
+    relay: relay.Relay
+    url: str
+    source: tuple[str, dict[str, str]]
 
 
 @dataclass(frozen=True)
@@ -712,13 +729,34 @@ def addon_feeds(manifest, game):
     return out
 
 
+def doms9_feeds(game):
+    """Return current direct NBA event streams while retaining playlist headers."""
+    found, seen = [], set()
+    text = tv.fetch_text(DOMS9_EVENTS, timeout=8)
+    for title, source in tv.iptv_channels(text, 'doms9', groups=frozenset({'Live Events'})):
+        if not title_matches(title, game):
+            continue
+        identity = (source.url, source.headers)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        found.append(Feed('doms9', title, feed_side(title), source.url, 'direct', dict(source.headers),
+                          'live event playlist; availability not yet checked'))
+        if len(found) >= 12:
+            break
+    return found
+
+
 def feed_tasks(game, config):
     tasks = [('StreamFree', lambda: sf_feeds(request(SF), game)),
              ('PPV', lambda: ppv_feeds(request(PPV), game)),
-             ('NTV', lambda: ntv_feeds(game))]
+             ('NTV', lambda: ntv_feeds(game)),
+             ('SportsBite', lambda: sportsbite_feeds(game))]
     if game.league == 'nba':
         tasks.extend([('NBA Monster', lambda: monster_feeds(game)),
                       ('NBA Bite', lambda: directory_feeds(game))])
+        if game.state == 'live':
+            tasks.append(('doms9', lambda: doms9_feeds(game)))
     if game.league in providers.ROXIE_PAGES:
         tasks.append(('RoxieStreams', lambda: roxie_feeds(game)))
     if config.get('addon'):
@@ -777,6 +815,14 @@ def roxie_feeds(game):
             for item in providers.roxie_entries(game, title_matches)]
 
 
+def sportsbite_feeds(game):
+    headers = {'Referer':providers.SPORTSBITE+'/', 'Origin':providers.SPORTSBITE}
+    return [Feed('SportsBite', ' | '.join(part for part in (item['name'], item['quality']) if part),
+                 url=item['url'], kind='direct', headers=dict(headers),
+                 note='plain HLS from the event page; availability not yet checked')
+            for item in providers.sportsbite_entries(game, title_matches)]
+
+
 def ntv_feeds(game):
     def fetch_server(server):
         data = request(f'{NTV}/api/get-matches?server={server}&type=both',
@@ -816,12 +862,20 @@ def ntv_feeds(game):
 # after an underrun so one slow segment does not cause repeated stutters.
 HLS_OPTIONS = 'allowed_extensions=ALL,allowed_segment_extensions=ALL,extension_picky=0,seg_max_retry=3'
 STALL_OPTIONS = ('cache-pause-wait=2', 'network-timeout=20')
+BACK_BUFFER_SIZE = '128MiB'
 
 
-def mpv_command(url, headers=None, *, cache=15, terminal_video=False):
+def mpv_command(url, headers=None, *, cache=15, terminal_video=False, live_rewind=False):
     # Software decoding drops about 8 frames a second of 1080p60 on an M2 Air; hardware decoding drops none.
-    cmd = ['mpv', '--no-ytdl', '--force-window=yes', '--title=Sports CLI', '--hwdec=auto-safe', '--demuxer-lavf-o=' + HLS_OPTIONS, '--cache=yes', f'--cache-secs={cache}', '--demuxer-max-bytes=256MiB', '--demuxer-readahead-secs=' + str(cache)]
+    hls_options = HLS_OPTIONS + (',prefer_x_start=1' if live_rewind else '')
+    cmd = ['mpv', '--no-ytdl', '--force-window=yes', '--title=Sports CLI', '--hwdec=auto-safe',
+           '--demuxer-lavf-o=' + hls_options, '--cache=yes', f'--cache-secs={cache}',
+           '--demuxer-max-bytes=256MiB', '--demuxer-max-back-bytes=' + BACK_BUFFER_SIZE,
+           f'--demuxer-readahead-secs={cache}']
     cmd.extend('--' + option for option in STALL_OPTIONS)
+    if live_rewind:
+        script = pathlib.Path(__file__).with_name('data') / 'live_rewind.lua'
+        cmd.extend([f'--script={script}', f'--script-opts-append=sports_rewind-live_url={url}'])
     if terminal_video:
         cmd.append('--vo=tct')
     for name, value in (headers or {}).items():
@@ -844,6 +898,7 @@ def find_iina():
 def iina_command(executable, url, headers=None, *, cache=15):
     cmd = [executable, '--no-stdin', '--mpv-ytdl=no', '--mpv-force-media-title=Sports CLI',
            '--mpv-hwdec=auto-safe', '--mpv-cache=yes', f'--mpv-cache-secs={cache}', '--mpv-demuxer-max-bytes=256MiB',
+           '--mpv-demuxer-max-back-bytes=' + BACK_BUFFER_SIZE,
            '--mpv-demuxer-lavf-o=' + HLS_OPTIONS, *('--mpv-' + option for option in STALL_OPTIONS)]
     fields = []
     for name, value in (headers or {}).items():
@@ -884,6 +939,7 @@ def celluloid_command(executable, url, headers=None, *, cache=15):
     cmd = [executable, '--no-existing-session', '--mpv-ytdl=no',
            '--mpv-force-media-title=Sports CLI', '--mpv-cache=yes',
            f'--mpv-cache-secs={cache}', '--mpv-demuxer-max-bytes=256MiB',
+           '--mpv-demuxer-max-back-bytes=' + BACK_BUFFER_SIZE,
            '--mpv-demuxer-lavf-o=' + HLS_OPTIONS, *('--mpv-' + option for option in STALL_OPTIONS)]
     fields = []
     for name, value in (headers or {}).items():
@@ -956,7 +1012,8 @@ def fit_words(text, width):
 
 
 class App:
-    def __init__(self, screen, config, *, ad_mute_enabled=False, ai_ad_mute_enabled=False, ai_ad_observe_enabled=False):
+    def __init__(self, screen, config, *, ad_mute_enabled=False, ai_ad_mute_enabled=False, ai_ad_observe_enabled=False,
+                 rewind_available=False):
         self.scr, self.config = screen, config
         self.games, self.all_games, self.feeds = [], [], []
         self.replays = []
@@ -1081,6 +1138,8 @@ class App:
         self.cache = int(config.get('cache', 15)) if str(config.get('cache', 15)) in ('5','15','30') else 15
         self.terminal_video = bool(config.get('terminal_video', False))
         self.dual_stream = config.get('dual_stream', True) is not False
+        self.rewind_available = rewind_available
+        self.live_rewind = config.get('live_rewind') is True
         self.ad_breaks = config.get('ad_breaks') if config.get('ad_breaks') in breaks.MODES else 'mute'
         self.stream_notes = {}
         self.record_dir = None
@@ -1146,13 +1205,11 @@ class App:
                 return (reachability, *grading.score(history.get(grading.source_key(feed), {})))
             feeds.sort(key=rank, reverse=True)
         else:
-            # Working sources first, then the sharpest picture, smooth before laggy at the same height. The height is
-            # measured, else what the label says. Speed comes from one short sample, too noisy to sink 1080p below 540p.
             def order(feed):
                 status = self.manual_status.get(id(feed), self.auto_checks.get(id(feed)))
                 group = 0 if status == 'OK' else 2 if self.failed_check(feed) else 1
                 height = self.auto_heights.get(id(feed)) or listed_height(feed)
-                return (group, -height, smoothness(self.auto_speeds.get(id(feed))))
+                return (group, smoothness(self.auto_speeds.get(id(feed))), -height)
             feeds.sort(key=order)
         return feeds
 
@@ -1514,6 +1571,7 @@ class App:
             if self.ai_ad_mute and self.ad_breaks != 'mute': context.append('breaks: ' + breaks.LABELS[self.ad_breaks])
             if self.rank_by_checks: context.append('ranked by past checks')
             if not self.dual_stream and self.feed_context in ('live', 'tv'): context.append('backup off')
+            if self.feed_context == 'live' and self.rewind_enabled(): context.append('live rewind on')
             self.put(4, 1, '  ·  '.join(context), curses.A_DIM)
             self.fi = min(self.fi, len(fs) if self.more_streams() else max(0, len(fs)-1))
             name_width = max(14, min(50, w-31))
@@ -1524,7 +1582,8 @@ class App:
             views = self.source_views(fs)
             bottom -= 1
             # Rows take one line, or two when there is something to say about the source.
-            heights = [2 if view.detail or len(view.name) > name_width else 1 for view in views]
+            heights = [2 if view.detail or len(view.name) > name_width or index == self.fi else 1
+                       for index, view in enumerate(views)]
             focus = min(self.fi, len(fs) - 1)
             start, used = max(0, focus), heights[focus] if fs else 0
             while start > 0 and used + heights[start-1] <= bottom-6: start -= 1; used += heights[start]
@@ -1539,7 +1598,8 @@ class App:
                 row = f'{row:<{w-6}}' if selected else row
                 self.put(y, 2, f'{">" if selected else " "} {row}', attr)
                 if heights[index] == 2:
-                    detail = ' '.join(filter(None, [view.name if short_name != view.name else '', view.detail]))
+                    detail = '  ·  '.join(filter(None, [view.site if selected else '',
+                                                       view.name if short_name != view.name else '', view.detail]))
                     self.put(y+1, 4, detail, curses.A_DIM)
                 y += heights[index]
             else:
@@ -2543,9 +2603,14 @@ class App:
         return command, built.as_dict(), ''
 
     def play(self, feed, *, resolved=None):
-        if not self.player_ready(feed): return
+        if not self.player_ready(feed):
+            self.discard_prepared_rewind(resolved)
+            return
         iina = find_iina() if self.player == 'iina' else None
         celluloid = find_celluloid() if self.player == 'celluloid' else None
+        rewind = resolved if isinstance(resolved, RewindPlayback) else None
+        if rewind is not None:
+            resolved = rewind.source
         if resolved is None:
             self.message = 'Resolving selected stream...'; self.render()
             try:
@@ -2559,12 +2624,16 @@ class App:
                 return
         else:
             url, headers = resolved
+        stream_note = self.stream_notes.pop(url, '')
+        if rewind is not None and not self.rewind_enabled():
+            if rewind.url != url: self.discard_prepared_rewind(rewind)
+            rewind = None
         if self.player == 'iina':
             try:
                 result = subprocess.run(iina_command(iina, url, headers, cache=self.cache),
                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                         stderr=subprocess.DEVNULL, timeout=10, check=False)
-                self.message = ('Opened IINA. Keep this terminal open for local streams.' if result.returncode == 0
+                self.message = ('Opened IINA. Keep this terminal open for local streams.' + stream_note if result.returncode == 0
                                 else f'IINA could not start (status {result.returncode}).')
             except (OSError, subprocess.TimeoutExpired) as exc:
                 self.message = f'Could not start IINA: {type(exc).__name__}'
@@ -2575,10 +2644,16 @@ class App:
                                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                            stderr=subprocess.DEVNULL, start_new_session=True)
                 self.gui_players.append(process)
-                self.message = 'Launched Celluloid. Keep this terminal open for local streams.'
+                self.message = 'Launched Celluloid. Keep this terminal open for local streams.' + stream_note
             except OSError as exc:
                 self.message = f'Could not start Celluloid: {type(exc).__name__}'
             return
+        rewinding = rewind is not None and rewind.relay.enable_rewind(rewind.url)
+        if rewinding:
+            url, headers = rewind.url, {}
+        elif rewind is not None and url != rewind.url:
+            rewind.relay.discard_merged(rewind.url)
+            rewind = None
         intervals, ad_note = [], ''
         if self.ad_mute:
             if self.feed_context == 'replay':
@@ -2599,7 +2674,7 @@ class App:
             ad_note = (' AI ad mute is currently limited to NBA broadcasts.' if leagues == {'nba'}
                        else ' The installed ad model was not trained on this league.')
         temporary, monitor, preview = None, None, None
-        command = mpv_command(url, headers, cache=self.cache, terminal_video=self.terminal_video)
+        command = mpv_command(url, headers, cache=self.cache, terminal_video=self.terminal_video, live_rewind=rewinding)
         command, _marks, seek_note = self.replay_marks(url, headers, command)
         ad_note += seek_note
         if self.record_dir:
@@ -2626,8 +2701,10 @@ class App:
                 if preview: preview.close(); preview = None
                 if temporary: temporary.cleanup(); temporary = None
                 ad_note = ' Ad mute could not start.'
-        ad_note = self.stream_notes.pop(url, '') + ad_note
-        self.message = 'Starting mpv. Press q in mpv to return.' + ad_note; self.render()
+        ad_note = stream_note + ad_note
+        rewind_note = (' Alt+r rewind, Alt+Home oldest, Alt+l live.' if rewinding else
+                       ' Live rewind is unavailable for this stream.' if self.feed_context == 'live' and self.rewind_enabled() else '')
+        self.message = 'Starting mpv. Press q in mpv to return.' + rewind_note + ad_note; self.render()
         curses.def_prog_mode(); curses.endwin()
         try:
             result = subprocess.run(command, check=False)
@@ -2642,6 +2719,7 @@ class App:
             if monitor: monitor.stop()
             if preview: preview.close()
             if temporary: temporary.cleanup()
+            if rewind is not None: rewind.relay.discard_merged(rewind.url)
             curses.reset_prog_mode(); self.scr.refresh()
 
     def break_handler(self):
@@ -2692,24 +2770,62 @@ class App:
         self.message = f'{"Opening" if action == "play" else "Inspecting"} {feed.source}; Esc cancels.'
         backups = self.backup_candidates(feed) if action == 'play' else []
         context = self.feed_context
+        prepare_rewind = action == 'play' and context == 'live' and self.rewind_enabled()
         def worker():
             pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(backups)) if backups else None
             # Resolve backups alongside the selected source; never let them delay it for long.
             pending = [(pool.submit(self.resolve_feed, backup), backup) for backup in backups] if pool else []
             try:
-                url, headers = self.resolve_feed(feed)
-                if pending: url, headers = self.merge_backup(url, headers, pending)
-                if action == 'play' and context == 'replay':
-                    # Fetch the replay's playlist here, off the screen thread; play() reads it for the timeline.
-                    try: self.replay_manifests = {url: timeline.media_playlist(url, headers)}
-                    except (OSError, ValueError, TypeError): pass
-                result, error = (url, headers), None
+                try:
+                    url, headers = self.resolve_feed(feed)
+                except Exception as exc:
+                    if isinstance(exc, DependencyError) or not pending:
+                        raise
+                    result = self.fallback_from_pending(pending)
+                    if result is None:
+                        raise
+                else:
+                    if pending: url, headers = self.merge_backup(url, headers, pending)
+                    if action == 'play' and context == 'replay':
+                        # Fetch the replay's playlist here, off the screen thread; play() reads it for the timeline.
+                        try: self.replay_manifests = {url: timeline.media_playlist(url, headers)}
+                        except (OSError, ValueError, TypeError): pass
+                    result = (url, headers)
+                if prepare_rewind:
+                    if isinstance(result, ResolvedFallback):
+                        result = replace(result, resolved=self.prepare_rewind(*result.resolved))
+                    else:
+                        result = self.prepare_rewind(*result)
+                error = None
             except Exception as exc:
                 result, error = None, exc
             finally:
                 if pool: pool.shutdown(wait=False, cancel_futures=True)
-            if not self.closed.is_set(): self.action_queue.put((serial, generation, feed, action, result, error))
+            if self.closed.is_set():
+                self.discard_prepared_rewind(result)
+            else:
+                self.action_queue.put((serial, generation, feed, action, result, error))
         threading.Thread(target=worker, daemon=True).start()
+
+    def rewind_enabled(self):
+        return self.rewind_available and self.live_rewind and self.player == 'mpv' and not self.record_dir
+
+    def prepare_rewind(self, url, headers):
+        try:
+            local = self.get_relay()
+            if url.startswith(local.base + '/m/') and local.kept(url) is not None:
+                return RewindPlayback(local, url, (url, headers))
+            wrapped, _ = local.add_merged([(url, headers)], minimum=1)
+            if wrapped:
+                return RewindPlayback(local, wrapped, (url, headers))
+        except (OSError, ValueError, DependencyError):
+            pass
+        return url, headers
+
+    @staticmethod
+    def discard_prepared_rewind(result):
+        if isinstance(result, ResolvedFallback): result = result.resolved
+        if isinstance(result, RewindPlayback): result.relay.discard_merged(result.url)
 
     def backup_candidates(self, feed):
         """Other live sources for the same broadcast side, reachable ones first."""
@@ -2722,6 +2838,7 @@ class App:
         # PPV sources resolve through the slower local resolver, so try them after other sources.
         options.sort(key=lambda item: (status(item) != 'OK', item.side != feed.side,
                                        isinstance(status(item), str) and status(item).startswith('HTTP '),
+                                       smoothness(self.auto_speeds.get(id(item))),
                                        item.kind == 'ppv'))
         return options[:2]
 
@@ -2749,6 +2866,24 @@ class App:
         kept = getattr(relay, 'kept', lambda _: None)(merged) or [0, 1]
         self.stream_notes[merged] = f' Backup: {futures[found[kept[1] - 1]].source}.'
         return merged, {}
+
+    def fallback_from_pending(self, pending, budget=10):
+        """Use a backup that was already resolving when the selected source failed."""
+        remaining = {future for future, _ in pending}
+        deadline = time.monotonic() + budget
+        while remaining and time.monotonic() < deadline:
+            done, remaining = concurrent.futures.wait(
+                remaining, timeout=max(0, deadline - time.monotonic()),
+                return_when=concurrent.futures.FIRST_COMPLETED)
+            for future, backup in pending:
+                if future not in done:
+                    continue
+                try:
+                    resolved = future.result()
+                except Exception:
+                    continue
+                return ResolvedFallback(backup, resolved)
+        return None
 
     def show_stream_url(self, url, headers):
         curses.def_prog_mode(); curses.endwin()
@@ -2778,12 +2913,17 @@ class App:
             except queue.Empty: break
             self.action_inflight.discard(serial)
             current = self.action_current
-            if not current or current[0] != serial: continue
+            if not current or current[0] != serial:
+                self.discard_prepared_rewind(result)
+                continue
             self.action_current = None
-            if self.closed.is_set() or generation != self.feed_generation or self.mode != 'feeds': continue
+            if self.closed.is_set() or generation != self.feed_generation or self.mode != 'feeds':
+                self.discard_prepared_rewind(result)
+                continue
             visible = self.visible_feeds()
             if self.fi >= len(visible) or visible[self.fi] is not feed:
                 self.message = 'Source changed; previous request canceled.'
+                self.discard_prepared_rewind(result)
                 continue
             if error:
                 if action == 'play' and not isinstance(error, DependencyError):
@@ -2792,7 +2932,13 @@ class App:
                 else:
                     self.message = str(error) if isinstance(error, DependencyError) else f'Stream unavailable: {error}'
             elif action == 'play':
-                self.play(feed, resolved=result)
+                chosen, resolved = feed, result
+                if isinstance(result, ResolvedFallback):
+                    self.hide_feed(feed)
+                    chosen, resolved = result.feed, result.resolved
+                    source = resolved.source if isinstance(resolved, RewindPlayback) else resolved
+                    self.stream_notes[source[0]] = f' Fallback: {chosen.source} after {feed.source} failed.'
+                self.play(chosen, resolved=resolved)
             else:
                 self.show_stream_url(*result)
 
@@ -3152,7 +3298,7 @@ class App:
 
     def settings_rows(self):
         """(label, current value, change) for the settings screen."""
-        return [
+        rows = [
             ('Video player', self.player, self.cycle_player),
             ('Buffer before playing', f'{self.cache} seconds', self.cycle_cache),
             ('Show video in this window', 'on' if self.terminal_video else 'off', self.toggle_terminal_video),
@@ -3164,6 +3310,19 @@ class App:
             ('More sources (add-on)', 'set' if self.config.get('addon') else 'none', self.configure_addon),
             ('Pay-per-view helper location', self.config.get('resolver_dir') or 'standard', self.configure_resolver),
         ]
+        if self.rewind_available:
+            value = ('on' if self.live_rewind else 'off') if self.player == 'mpv' else 'mpv only'
+            rows.append(('Live rewind', value, self.toggle_live_rewind))
+        return rows
+
+    def toggle_live_rewind(self):
+        if self.player != 'mpv':
+            self.message = 'Live rewind needs mpv.'
+            return
+        self.live_rewind = not self.live_rewind
+        self.config['live_rewind'] = self.live_rewind
+        save_config(self.config)
+        self.message = 'Live rewind on for supported live games.' if self.live_rewind else 'Live rewind off.'
 
     def cycle_player(self):
         if self.player != 'mpv': self.player = 'mpv'
@@ -3360,7 +3519,7 @@ def main():
     try:
         def run_ui(screen):
             app = App(screen, config, ad_mute_enabled=args.ad_mute, ai_ad_mute_enabled=args.ai_ad_mute,
-                      ai_ad_observe_enabled=args.ai_ad_observe)
+                      ai_ad_observe_enabled=args.ai_ad_observe, rewind_available=True)
             app.record_dir = args.record
             if args.search:
                 app.mode = 'search'; app.search_return = 'home'

@@ -162,8 +162,10 @@ A key that does nothing on the current screen says so on the status line. In sea
 | StreamFree | Multiple sports; sources marked not live are omitted and fresh playlist URLs are resolved on selection. |
 | PPV | Multiple sports and broadcast labels; uses the local PPV resolver. |
 | NTV | Multiple sports and event-specific servers; some channels require the app's local relay. |
+| SportsBite | Direct HLS feeds from matching live events. |
 | RoxieStreams | Plain HLS playlists for NBA, NHL, MLB, NFL, college football and soccer, found from the site's event pages; the stream check measures the picture. |
 | NBA Bite, NBA Monster | Additional NBA directories; individual embedded players are resolved when selected. |
+| doms9 | Direct feeds from the live-event playlist for NBA games in progress. |
 | Sports add-on | Optional compatible Stremio manifest configured with `a`; results depend on the add-on. |
 
 Sources are listed as Stream 1, Stream 2 and so on, best first; the number also plays it, and the second line names the site and marks the best working one Recommended. A dash for broadcast side or picture means the directory did not provide it. The PICTURE column shows the measured resolution once a check has run, otherwise the one the directory reported. Labels can be wrong and directories can list the same stream more than once. Sources that do not report live status may still be unavailable.
@@ -178,9 +180,25 @@ Choose Live TV in Home's menu (or press `4`), or start with `./sports-cli --tv`.
 
 ### Backup sources
 
-When you play a live game, the app also resolves up to two other sources for the same broadcast side and serves the one that works and lines up best with your choice (the same segment names or the same clock, so the switch can be seamless), together with your choice, through the local relay on `127.0.0.1`. The relay downloads each segment before handing it to the player. If your source freezes, stops listing new segments, fails a segment, or downloads slower than the game plays, playback continues from the backup without the player seeing an error. Once your source has worked again for 30 seconds, playback returns to it, but only when the backup is on the same clock, so the return is seamless; otherwise it stays on the backup. When both sources re-host the same upstream stream, the relay resumes at the same segment or timestamp, so the switch is seamless. Independently encoded sources can show a short picture change, and if their clocks are unrelated mpv's time display jumps at the switch.
+When you play a live game, the app also resolves up to two other sources for the same broadcast side. It prefers sources that passed a check and can download video faster than it plays. The local relay on `127.0.0.1` keeps the backup that lines up best with your choice and downloads each segment before handing it to the player. If your source freezes, stops listing new segments, fails a segment, or downloads slower than the game plays, the relay can continue from the backup. Once your source has worked again for 30 seconds, playback returns to it when the backup shares its video clock. Independently encoded sources can show a short picture change, and if their clocks are unrelated mpv's time display jumps at the switch.
+
+If a selected live feed fails to resolve, playback can start from a backup that has resolved in the meantime.
 
 The backup is used only for live HLS sources that are not encrypted or split into separate audio playlists; browser-only sources are not used as backups, and PPV sources are tried after the others because their resolver is slower. Home and away feeds are never mixed, because their commentary differs. If no backup resolves within about 10 seconds, the stream plays directly as before. Turn this off in Settings (`,`); the setting is saved. A backup doubles playlist requests but not video downloads, which come from one source at a time.
+
+### Rewind during playback
+
+Press `←` or `→` in mpv to seek by five seconds. Press `↓` to go back a minute when that much video is available. The player can use 128 MiB for played video and borrow unused space from the forward buffer. How far you can rewind depends on the stream's bitrate and the video available to the player. The **Buffer before playing** setting controls how much video the player tries to read ahead.
+
+In the terminal app, open Settings with `,` and turn on **Live rewind** for compatible live games in mpv. The app keeps up to 15 minutes of video on your computer, capped at 512 MiB. History starts when playback starts. Sports CLI clears the history when you close mpv.
+
+| In mpv with Live rewind on | Action |
+| --- | --- |
+| `Alt+r` | Play from about 30 seconds behind live, or the oldest saved point if less is available |
+| `Alt+Home` | Play from the oldest saved point |
+| `Alt+l` | Go back to live |
+
+Live rewind works with supported unencrypted HLS feeds. Sports CLI plays other feeds as usual.
 
 ### Replays
 

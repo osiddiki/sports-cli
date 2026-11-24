@@ -1,5 +1,6 @@
 import concurrent.futures
 import unittest
+import urllib.parse
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -26,7 +27,7 @@ class MergeTest(unittest.TestCase):
         parsed = playlist('a_', 10, 12)
         self.assertEqual([s.seq for s in parsed.segments], [10, 11, 12])
         self.assertEqual(parsed.segments[0].url, 'https://example.com/live/a_010.ts')
-        for tag in ('#EXT-X-MAP:URI="init.mp4"', '#EXT-X-KEY:METHOD=AES-128,URI="k"'):
+        for tag in ('#EXT-X-BYTERANGE:10@0', '#EXT-X-STREAM-INF:BANDWIDTH=1'):
             with self.assertRaises(merge.Unsupported):
                 merge.parse_media(f'#EXTM3U\n{tag}\n#EXTINF:2,\na.ts\n', 'https://example.com/')
         self.assertEqual(len(merge.parse_media('#EXTM3U\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:2,\na.ts\n',
@@ -267,6 +268,7 @@ class BackupSelectionTest(unittest.TestCase):
         app = nba.App.__new__(nba.App)
         app.dual_stream, app.feed_context = True, 'live'
         app.hidden_feeds, app.manual_status, app.auto_checks, app.stream_notes = set(), {}, {}, {}
+        app.auto_speeds = {}
         return app
 
     def test_backups_keep_the_broadcast_side_and_prefer_reachable_sources(self):
@@ -442,6 +444,152 @@ class RelayServerTests(unittest.TestCase):
             self.assertEqual(len(served), 2)
         finally:
             pool.close(); origin.shutdown(); origin.server_close()
+
+
+class EncryptedMediaTest(unittest.TestCase):
+    BASE = 'https://example.com/live/index.m3u8'
+
+    def test_parse_media_keeps_an_aes_key_and_an_init_section(self):
+        text = ('#EXTM3U\n#EXT-X-TARGETDURATION:2\n'
+                '#EXT-X-KEY:METHOD=AES-128,URI="keys/k1.bin",IV=0x0102,KEYFORMAT="identity"\n'
+                '#EXT-X-MAP:URI="init.mp4"\n#EXTINF:2,\na.ts\n')
+        parsed = merge.parse_media(text, self.BASE)
+        self.assertEqual(parsed.key, {'METHOD': 'AES-128', 'URI': 'keys/k1.bin', 'IV': '0x0102', 'KEYFORMAT': 'identity'})
+        self.assertEqual(parsed.init, 'https://example.com/live/init.mp4')
+        plain = merge.parse_media('#EXTM3U\n#EXTINF:2,\na.ts\n', self.BASE)
+        self.assertEqual((plain.key, plain.init), (None, None))
+
+    def test_method_none_is_ignored_and_other_methods_still_fall_back(self):
+        nokey = '#EXTM3U\n#EXT-X-KEY:METHOD=NONE,URI="k"\n#EXTINF:2,\na.ts\n'
+        self.assertIsNone(merge.parse_media(nokey, self.BASE).key)
+        with self.assertRaises(merge.Unsupported):
+            merge.parse_media('#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="k"\n#EXTINF:2,\na.ts\n', self.BASE)
+
+    def test_render_emits_the_key_then_the_map_before_the_first_segment(self):
+        timeline = merge.Timeline()
+        timeline.commit(0, merge.Segment(0, 'https://e/0.ts', 2.0), False, 'k0')
+        timeline.key_iv = '0xAB'
+        lines = timeline.render(lambda key: f'{key}.ts', key_url='http://127.0.0.1:1/resource/r',
+                                init_url='http://127.0.0.1:1/init/i').splitlines()
+        self.assertEqual(lines[5:9], ['#EXT-X-KEY:METHOD=AES-128,URI="http://127.0.0.1:1/resource/r",IV=0xAB',
+                                      '#EXT-X-MAP:URI="http://127.0.0.1:1/init/i"', '#EXTINF:2.000,', 'k0.ts'])
+        timeline.key_iv = None
+        self.assertNotIn(',IV=', timeline.render(lambda key: key, key_url='http://127.0.0.1:1/resource/r'))
+        plain = merge.Timeline()
+        plain.commit(0, merge.Segment(0, 'https://e/0.ts', 2.0), False, 'k0')
+        self.assertNotIn('#EXT-X-KEY', plain.render(lambda key: key))
+
+
+class RelayEncryptionTest(unittest.TestCase):
+    def session(self, text):
+        return {'url': 'https://origin.example/live/index.m3u8', 'referer': 'https://page.example/', 'renew': None,
+                'playlist_lock': relay.threading.Lock(), 'cached_playlist': None, 'cached_until': 0,
+                'kind': 'streamfree', 'initial_playlist': text}
+
+    @staticmethod
+    def uri(tag):
+        return urllib.parse.urlsplit(tag.split('URI="', 1)[1].split('"', 1)[0]).path
+
+    def test_get_playlist_points_keys_and_maps_at_local_resources(self):
+        text = ('#EXTM3U\n#EXT-X-TARGETDURATION:2\n'
+                '#EXT-X-KEY:METHOD=AES-128,URI="keys/k1.bin",IV=0xAB\n'
+                '#EXT-X-MAP:URI="/init.mp4"\n#EXTINF:2,\nseg0.ts\n')
+        server = relay.Relay()
+        try:
+            body, kind = server.get_playlist('sid', self.session(text))
+            body = body.decode()
+            key_line = next(line for line in body.splitlines() if line.startswith('#EXT-X-KEY:'))
+            map_line = next(line for line in body.splitlines() if line.startswith('#EXT-X-MAP:'))
+            self.assertEqual(key_line, f'#EXT-X-KEY:METHOD=AES-128,URI="{server.base}/resource/'
+                                       + self.uri(key_line).rsplit('/', 1)[1] + '",IV=0xAB')
+            self.assertEqual(map_line, f'#EXT-X-MAP:URI="{server.base}/init/' + self.uri(map_line).rsplit('/', 1)[1] + '"')
+            self.assertEqual(kind, 'application/vnd.apple.mpegurl')
+            # Encrypted segments are ciphertext, so the unwrapper must not see them.
+            self.assertIn(server.base + '/raw/', body)
+            with patch.object(relay, '_download', return_value=b'0123456789abcdef'):
+                self.assertEqual(server.get(self.uri(key_line)), (b'0123456789abcdef', 'application/octet-stream'))
+                segment = next(line for line in body.splitlines() if line.startswith(server.base + '/raw/'))
+                self.assertEqual(server.get(urllib.parse.urlsplit(segment).path), (b'0123456789abcdef', 'video/mp2t'))
+        finally:
+            server.close()
+
+    def test_plain_segments_keep_the_image_unwrapper(self):
+        text = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg0.ts\n'
+        server = relay.Relay()
+        try:
+            body = server.get_playlist('sid', self.session(text))[0].decode()
+            self.assertIn('/segment/', body)
+            self.assertNotIn('/raw/', body)
+        finally:
+            server.close()
+
+    def test_init_resource_is_served_as_mp4(self):
+        server = relay.Relay()
+        try:
+            key = server.keep('sid', 'https://origin.example/init.mp4', 'https://page.example/')
+            with patch.object(relay, '_download', return_value=b'\x00\x00\x00\x18ftyp'):
+                self.assertEqual(server.get('/init/' + key), (b'\x00\x00\x00\x18ftyp', 'video/mp4'))
+                self.assertEqual(server.get('/resource/' + key), (b'\x00\x00\x00\x18ftyp', 'application/octet-stream'))
+        finally:
+            server.close()
+
+
+class MergedEncryptionTest(unittest.TestCase):
+    @staticmethod
+    def media_playlist(key, iv):
+        return ('#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n'
+                f'#EXT-X-KEY:METHOD=AES-128,URI="{key}",IV={iv}\n#EXT-X-MAP:URI="init.mp4"\n' +
+                ''.join(f'#EXTINF:2,\nseg-{n:03d}.ts\n' for n in range(6))).encode()
+
+    def fetch(self, url, *args, **kwargs):
+        if url.endswith('key.bin'): return b'k' * 16
+        if url.endswith('init.mp4'): return b'init'
+        if url.endswith('.m3u8'): return self.media_playlist('key.bin', '0xAB' if 'primary' in url else '0xCD')
+        return ts_with_pts(int(url[-6:-3]) * 180000)
+
+    def test_merged_renders_the_active_sources_key_and_init(self):
+        server = relay.Relay()
+        try:
+            with patch.object(relay, '_download', side_effect=self.fetch), patch.object(relay.Merged, 'start'):
+                url, usable = server.add_merged([('https://primary.example/live.m3u8', {'Referer': 'https://page.example/'}),
+                                                 ('https://backup.example/live.m3u8', {'Referer': 'https://page.example/'})])
+                session = next(iter(server.merged.values()))
+                self.assertEqual(usable, 2)
+                session.pump()
+                manifest = session.playlist().decode()
+                primary = session.sources[0]
+                self.assertEqual(primary['key_iv'], '0xAB')
+                self.assertTrue(primary['key_url'].startswith(server.base + '/resource/'))
+                self.assertTrue(primary['init_url'].startswith(server.base + '/init/'))
+                self.assertIn(f'#EXT-X-KEY:METHOD=AES-128,URI="{primary["key_url"]}",IV=0xAB', manifest)
+                self.assertIn(f'#EXT-X-MAP:URI="{primary["init_url"]}"', manifest)
+                session.active = 1
+                switched = session.playlist().decode()
+                self.assertIn(f'#EXT-X-KEY:METHOD=AES-128,URI="{session.sources[1]["key_url"]}",IV=0xCD', switched)
+                with patch.object(relay, '_download', side_effect=self.fetch):
+                    self.assertEqual(server.get(urllib.parse.urlsplit(primary['key_url']).path)[0], b'k' * 16)
+        finally:
+            server.close()
+
+    def test_an_unreadable_key_falls_back_to_plain_output(self):
+        server = relay.Relay()
+        def fetch(url, *args, **kwargs):
+            if url.endswith('key.bin'): raise relay.urllib.error.URLError('key unavailable')
+            if url.endswith('init.mp4'): return b'init'
+            if url.endswith('.m3u8'): return self.media_playlist('key.bin', '0xAB')
+            return ts_with_pts(int(url[-6:-3]) * 180000)
+        try:
+            with patch.object(relay, '_download', side_effect=fetch), patch.object(relay.Merged, 'start'):
+                url, usable = server.add_merged([('https://primary.example/live.m3u8', {})], minimum=1)
+                session = next(iter(server.merged.values()))
+                self.assertEqual(usable, 1)
+                session.pump()
+                manifest = session.playlist().decode()
+                self.assertIsNone(session.sources[0]['key_url'])
+                self.assertNotIn('#EXT-X-KEY', manifest)
+                self.assertIn('#EXT-X-MAP', manifest)
+        finally:
+            server.close()
 
 
 if __name__ == '__main__':

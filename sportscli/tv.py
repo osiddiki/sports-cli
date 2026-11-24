@@ -31,7 +31,7 @@ PLAYLISTS = [Playlist('iptv-org', IPTV_US),
                       groups=frozenset({'USA', 'UK', 'Canada', 'Australia', 'Ireland', 'News', 'Business', 'Weather'})),
              # Business channels, kept only for the regional feeds listed in ALTERNATES (the whole list is mostly foreign).
              Playlist('iptv-org', 'https://iptv-org.github.io/iptv/categories/business.m3u', r'cnbc (?:asia|europe|world|uk)')]
-DADDYLIVE = 'https://dlive.sx/24-7-channels.php'
+DADDYLIVE = 'https://thedaddy.li/24-7-channels.php'
 MAX_PLAYLIST = 4_000_000
 ADULT = re.compile(r'18\+|\bxxx\b|\badult\b|\bporn', re.I)
 

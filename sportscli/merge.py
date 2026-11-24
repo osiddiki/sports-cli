@@ -29,10 +29,11 @@ class Segment:
 
 
 class Playlist:
-    __slots__ = ('target', 'segments', 'endlist')
+    __slots__ = ('target', 'segments', 'endlist', 'key', 'init')
 
-    def __init__(self, target, segments, endlist):
+    def __init__(self, target, segments, endlist, key=None, init=None):
         self.target, self.segments, self.endlist = target, segments, endlist
+        self.key, self.init = key, init
 
 
 def _attributes(text):
@@ -79,6 +80,7 @@ def parse_media(text, base):
     if not text.lstrip().startswith('#EXTM3U'): raise ValueError('invalid playlist')
     sequence, target, segments, endlist = 0, 6.0, [], False
     duration, next_pdt, discontinuity = None, None, False
+    key, init = None, None
     for raw in text.splitlines():
         line = raw.strip()
         if not line: continue
@@ -95,9 +97,14 @@ def parse_media(text, base):
         elif line == '#EXT-X-ENDLIST':
             endlist = True
         elif line.startswith('#EXT-X-KEY:'):
-            if _attributes(line[len('#EXT-X-KEY:'):]).get('METHOD', 'NONE') != 'NONE':
-                raise Unsupported('encrypted playlist')
-        elif line.startswith(('#EXT-X-MAP', '#EXT-X-BYTERANGE', '#EXT-X-STREAM-INF')):
+            attributes = _attributes(line[len('#EXT-X-KEY:'):])
+            method = attributes.get('METHOD', 'NONE')
+            if method == 'AES-128': key = attributes
+            elif method != 'NONE': raise Unsupported('encrypted playlist')
+        elif line.startswith('#EXT-X-MAP'):
+            uri = _attributes(line[len('#EXT-X-MAP:'):]).get('URI')
+            init = urllib.parse.urljoin(base, uri) if uri else None
+        elif line.startswith(('#EXT-X-BYTERANGE', '#EXT-X-STREAM-INF')):
             raise Unsupported(line.split(':', 1)[0][1:].lower())
         elif not line.startswith('#'):
             length = duration if duration and duration > 0 else target
@@ -105,7 +112,7 @@ def parse_media(text, base):
                                     length, next_pdt, discontinuity))
             next_pdt = next_pdt + length if next_pdt is not None else None
             duration, discontinuity = None, False
-    return Playlist(target, segments, endlist)
+    return Playlist(target, segments, endlist, key, init)
 
 
 def first_pts(data):
@@ -204,6 +211,8 @@ class Timeline:
 
     end_pts = None
 
+    key_iv = None
+
     def needs_alignment(self, index, plan):
         """True when this plan starts on another source without a shared name or clock."""
         if not plan or self.last is None or index == self.last_source or self.end_pts is None: return False
@@ -221,7 +230,7 @@ class Timeline:
     def keys(self):
         return {entry[1] for entry in self.entries}
 
-    def render(self, segment_url):
+    def render(self, segment_url, key_url=None, init_url=None):
         shown = self.entries[-self.window:]
         if not shown: raise ValueError('no verified segments yet')
         hidden = self.entries[:len(self.entries) - len(shown)]
@@ -229,6 +238,10 @@ class Timeline:
                  f'#EXT-X-TARGETDURATION:{max(1, math.ceil(max(e[2] for e in shown)))}',
                  f'#EXT-X-MEDIA-SEQUENCE:{shown[0][0]}',
                  f'#EXT-X-DISCONTINUITY-SEQUENCE:{self.dropped_discontinuities + sum(e[3] for e in hidden)}']
+        if key_url is not None:
+            # The key rule precedes EXT-X-MAP so an encrypted init section is covered by it.
+            lines.append(f'#EXT-X-KEY:METHOD=AES-128,URI="{key_url}"' + (f',IV={self.key_iv}' if self.key_iv else ''))
+        if init_url is not None: lines.append(f'#EXT-X-MAP:URI="{init_url}"')
         for _, key, duration, discontinuity in shown:
             if discontinuity: lines.append('#EXT-X-DISCONTINUITY')
             lines.append(f'#EXTINF:{duration:.3f},')
