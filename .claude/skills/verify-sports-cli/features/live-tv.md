@@ -1,6 +1,6 @@
 # Live TV
 
-Live TV channels (CNN, CNBC, MS NOW, Fox News and about 2,000 more) from iptv-org's free streams and DaddyLive's 24/7 pages, listed with the main news and network channels first.
+Live TV channels (CNN, CNBC, MS NOW, Fox News and about 3,900 more) from free M3U playlists, listed with the main news and network channels first.
 
 ## Sub-features
 
@@ -24,10 +24,9 @@ Preconditions: baseline; network without a proxy for the source checks.
 - **Search.** `$D 'expect:LIVE|LATER|No games' key:/ type:cnbc 'expect:TV CHANNELS' shot:results key:Enter 'expect:^ Streams' shot:sources`.
 - **Start there.** `$D --app-args="--tv" 'expect:ESPN +\d+ streams?' shot:start`.
 - **Filter.** `$D --app-args="--tv" 'expect:ESPN +\d+' key:f 'expect:Filter channels' type:weather key:Enter 'expect:filter: weather' shot:filtered`. Only weather channels remain.
-- **Sources.** `$D --app-args="--tv" 'expect:ESPN +\d+' key:Down key:Enter 'expect:ESPN2' 'expect:^ Streams' wait:6 shot:sources`. CNBC lists an iptv-org and a DaddyLive source; the STATUS column fills in (`OK` or `HTTP 404`).
+- **Sources.** `$D --app-args="--tv" 'expect:ESPN +\d+' key:Down key:Enter 'expect:ESPN2' 'expect:^ Streams' wait:6 shot:sources`. CNBC lists several iptv-org and Aria sources; the STATUS column fills in (`OK` or `HTTP 404`).
 
 ## Gotchas
 
 - The channel list loads in the background (spinner beside `Live TV`); expect a CNN row before pressing Enter.
-- iptv-org's CNBC stream has returned HTTP 404; its DaddyLive source played. Report what the STATUS column shows.
-- Inside a sandbox proxy, DaddyLive's player host is refused; the list still loads.
+- iptv-org's CNBC stream has returned HTTP 404; another of its sources played. Report what the STATUS column shows.

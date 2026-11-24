@@ -1,11 +1,9 @@
-"""Live TV channels: free direct streams from public M3U playlists plus DaddyLive's 24/7 list."""
+"""Live TV channels: free direct streams from public M3U playlists."""
 from __future__ import annotations
 
 import concurrent.futures
 import functools
-import html
 import re
-import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple, Optional
@@ -31,7 +29,6 @@ PLAYLISTS = [Playlist('iptv-org', IPTV_US),
                       groups=frozenset({'USA', 'UK', 'Canada', 'Australia', 'Ireland', 'News', 'Business', 'Weather'})),
              # Business channels, kept only for the regional feeds listed in ALTERNATES (the whole list is mostly foreign).
              Playlist('iptv-org', 'https://iptv-org.github.io/iptv/categories/business.m3u', r'cnbc (?:asia|europe|world|uk)')]
-DADDYLIVE = 'https://thedaddy.li/24-7-channels.php'
 MAX_PLAYLIST = 4_000_000
 ADULT = re.compile(r'18\+|\bxxx\b|\badult\b|\bporn', re.I)
 
@@ -124,21 +121,6 @@ def iptv_channels(text, provider='iptv-org', only=None, groups=frozenset()):
     return out
 
 
-def daddylive_channels(page, base):
-    """Parse the 24/7 list: each channel's stream page is resolved when it is selected."""
-    out, seen = [], set()
-    for href, text in re.findall(r'<a[^>]+href="([^"]*watch\.php\?id=(?:\d+))"[^>]*>(.*?)</a>', page, re.S | re.I):
-        number = re.search(r'id=(\d+)', href).group(1)
-        name = re.sub(r'\s*ID:\s*\d+\s*$', '', ' '.join(html.unescape(re.sub(r'<[^>]+>', ' ', text)).split()))
-        if not name or number in seen or ADULT.search(name): continue
-        seen.add(number)
-        watch = urllib.parse.urljoin(base, href)
-        stream = urllib.parse.urljoin(base, f'/stream/stream-{number}.php')
-        if providers.public_url(stream):
-            out.append((name, Source('DaddyLive', f'channel {number}', stream, 'candidate', referer=watch)))
-    return out
-
-
 def fetch_text(url, timeout=15):
     request = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0', 'Accept': '*/*'})
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -150,12 +132,9 @@ def fetch_text(url, timeout=15):
 def directory():
     """Return (channels, errors); featured channels first, then everything else by name."""
     def playlist(entry): return iptv_channels(fetch_text(entry.url), entry.provider, entry.only, entry.groups)
-    def daddy():
-        page, final = providers.fetch_html(DADDYLIVE, timeout=15, limit=3_000_000)
-        return daddylive_channels(page, final)
     found, errors = [], []
-    with concurrent.futures.ThreadPoolExecutor(len(PLAYLISTS) + 1) as pool:
-        jobs = [(entry.provider, pool.submit(playlist, entry)) for entry in PLAYLISTS] + [('DaddyLive', pool.submit(daddy))]
+    with concurrent.futures.ThreadPoolExecutor(len(PLAYLISTS)) as pool:
+        jobs = [(entry.provider, pool.submit(playlist, entry)) for entry in PLAYLISTS]
         for name, future in jobs:
             try: found.extend(future.result())
             except Exception as exc: errors.append(f'{name}: {type(exc).__name__}')  # noqa: BLE001

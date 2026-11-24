@@ -19,15 +19,6 @@ http://127.0.0.1/stream.m3u8
 rtmp://cdn.example/radio
 '''
 
-DADDY = '''<a href="/watch.php?id=345"><span>CNN USA</span> ID: 345</a>
-<a class="x" href="/watch.php?id=327">MSNBC
-   ID: 327</a>
-<a href="/watch.php?id=800">6&#039;eren Denmark ID: 800</a>
-<a href="/watch.php?id=501">18+ (Player-01) ID: 501</a>
-<a href="/watch.php?id=345">CNN USA ID: 345</a>
-<a href="/schedule.php">Schedule</a>'''
-
-
 class ChannelTests(unittest.TestCase):
     def test_playlist_keeps_headers_and_skips_unplayable_entries(self):
         found = tv.iptv_channels(PLAYLIST)
@@ -52,20 +43,22 @@ http://192.168.1.1:8080/live.m3u8
         self.assertEqual([(name, source.provider, source.url) for name, source in found],
                          [('MS NOW', 'Aria', 'http://95.143.42.59:1234/stream/msnow/master.m3u8')])
 
-    def test_daddylive_list_resolves_stream_pages_on_selection(self):
-        found = tv.daddylive_channels(DADDY, 'https://thedaddy.example/24-7-channels.php')
-        self.assertEqual([name for name, _ in found], ['CNN USA', 'MSNBC', "6'eren Denmark"])
-        cnn = found[0][1]
-        self.assertEqual((cnn.kind, cnn.url, cnn.referer),
-                         ('candidate', 'https://thedaddy.example/stream/stream-345.php',
-                          'https://thedaddy.example/watch.php?id=345'))
-
-    def test_featured_channels_merge_spellings_and_prefer_direct_streams(self):
-        found = tv.daddylive_channels(DADDY, 'https://thedaddy.example/') + tv.iptv_channels(PLAYLIST)
-        channels = tv.group(found)
-        self.assertEqual([c.name for c in channels[:3]], ['CNN', 'CNBC', 'MS NOW'])
-        self.assertTrue(all(c.featured for c in channels[:3]))
-        self.assertEqual([s.provider for s in channels[0].sources], ['iptv-org', 'DaddyLive'])
+    def test_featured_channels_merge_spellings_into_one_row(self):
+        text = '''#EXTM3U
+#EXTINF:-1,CNN
+https://cdn.example/cnn.us.m3u8
+#EXTINF:-1,CNN USA
+https://cdn.example/cnn.usa.m3u8
+#EXTINF:-1,MSNBC
+https://cdn.example/msnbc.m3u8
+#EXTINF:-1,6'eren Denmark
+https://cdn.example/six.m3u8
+'''
+        channels = tv.group(tv.iptv_channels(text))
+        self.assertEqual([c.name for c in channels[:2]], ['CNN', 'MS NOW'])
+        self.assertTrue(all(c.featured for c in channels[:2]))
+        self.assertEqual([s.url for s in channels[0].sources],
+                         ['https://cdn.example/cnn.us.m3u8', 'https://cdn.example/cnn.usa.m3u8'])
         self.assertEqual(channels[-1].name, "6'eren Denmark")
         self.assertFalse(channels[-1].featured)
 
@@ -115,7 +108,7 @@ class TvModeTests(unittest.TestCase):
         app = nba.App(None, {})
         app.current_channel = tv.Channel('CNN', [
             tv.Source('iptv-org', '720p', 'https://cdn.example/cnn.m3u8', 'direct', (('Referer', 'https://p.example/'),)),
-            tv.Source('DaddyLive', 'channel 345', 'https://d.example/stream/stream-345.php', 'candidate',
+            tv.Source('Site', 'channel 345', 'https://d.example/stream/stream-345.php', 'candidate',
                       referer='https://d.example/watch.php?id=345')])
         app.feed_context = 'tv'
         app.feed_workers = [object()]  # keep the test from starting worker threads
@@ -200,7 +193,7 @@ class TvModeTests(unittest.TestCase):
     def test_backups_cover_tv_channels(self):
         app = nba.App(None, {})
         app.feed_context = 'tv'
-        first, second = nba.Feed('iptv-org', '720p', url='a', kind='direct'), nba.Feed('DaddyLive', 'ch', url='b', kind='candidate')
+        first, second = nba.Feed('iptv-org', '720p', url='a', kind='direct'), nba.Feed('Add-on', 'ch', url='b', kind='candidate')
         app.feeds = [first, second]
         self.assertEqual(app.backup_candidates(first), [second])
 
