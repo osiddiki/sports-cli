@@ -48,21 +48,23 @@ class RelayModelConformance(unittest.TestCase):
                 last, plan = self.resume(lag=lag, pts=True)
                 if plan: self.assertEqual(plan[0], last + 1)  # never a repeat, never a jump
 
-    def test_names_and_dates_continue_when_the_backup_has_the_next_moment(self):
+    def test_names_and_dates_continue_after_the_last_moment_or_wait(self):
         for mode in ('names', 'pdt'):
-            with self.subTest(mode=mode):
-                last, plan = self.resume(lag=0, **{mode: True})
-                self.assertEqual(plan[0], last + 1)
+            for lag in range(4):
+                with self.subTest(mode=mode, lag=lag):
+                    last, plan = self.resume(lag=lag, **{mode: True})
+                    if plan: self.assertEqual(plan[0], last + 1)
+        # When the backup has not published the next moment yet, both modes wait instead of repeating.
+        for mode, lag in (('names', 3), ('pdt', 2)):
+            with self.subTest(waiting=mode, lag=lag):
+                _, plan = self.resume(lag=lag, **{mode: True})
+                self.assertEqual(plan, [])
 
-    def test_known_findings_names_dates_and_edge_fall_back_and_repeat(self):
-        # RelayFailover.tla finds NoRepeat breaking for Resume = "names", "pdt" and "edge":
-        # when the backup has not yet published the next moment (names: the moment that was
-        # playing), Timeline.plan() keeps the distance from the live edge instead of waiting.
-        # These assertions record today's behavior so that a fix shows up as a change here.
-        for mode, lag in (('names', 3), ('pdt', 2), (None, 1)):
-            with self.subTest(mode=mode, lag=lag):
-                last, plan = self.resume(lag=lag, **({mode: True} if mode else {}))
-                self.assertLessEqual(plan[0], last)
+    def test_unrelated_sources_fall_back_to_live_edge(self):
+        # RelayFailover.tla still finds NoRepeat breaking for Resume = "edge" when sources
+        # share no names, program dates, or video clock.
+        last, plan = self.resume(lag=1)
+        self.assertLessEqual(plan[0], last)
 
 if __name__ == '__main__':
     unittest.main()

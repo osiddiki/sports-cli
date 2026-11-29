@@ -579,15 +579,16 @@ https://stream.example/non-event.m3u8
     def test_backups_prefer_smooth_sources_on_the_same_broadcast(self):
         app = nba.App(None, {})
         self.addCleanup(app.close)
-        primary, slow, smooth, enough, away = [
+        primary, slow, smooth, sharper, enough, away = [
             nba.Feed('Source', name, side=side, url='https://example.com/' + name, kind='direct')
             for name, side in (('primary', 'home'), ('slow', 'home'), ('smooth', 'home'),
-                               ('enough', 'home'), ('away', 'away'))
+                               ('sharper', 'home'), ('enough', 'home'), ('away', 'away'))
         ]
-        app.feeds = [primary, slow, smooth, enough, away]
+        app.feeds = [primary, slow, smooth, sharper, enough, away]
         app.auto_checks = {id(feed): 'OK' for feed in app.feeds}
-        app.auto_speeds = {id(slow): 0.8, id(smooth): 3, id(enough): 1.5, id(away): 4}
-        self.assertEqual(app.backup_candidates(primary), [smooth, enough])
+        app.auto_speeds = {id(slow): 0.8, id(smooth): 3, id(sharper): 2.1, id(enough): 1.5, id(away): 4}
+        app.auto_heights = {id(slow): 2160, id(enough): 1440, id(sharper): 1080, id(smooth): 540, id(away): 2160}
+        self.assertEqual(app.backup_candidates(primary), [sharper, smooth])
 
     def test_checked_sources_order_by_measured_resolution(self):
         app = nba.App(None, {})

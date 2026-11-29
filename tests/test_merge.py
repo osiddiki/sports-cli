@@ -43,6 +43,14 @@ class MergeTest(unittest.TestCase):
         with self.assertRaises(merge.Unsupported):
             merge.variant_url('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",URI="audio.m3u8"\n' + master[8:],
                               'https://example.com/')
+        multi = ('#EXTM3U\n'
+                 '#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=960x540\n540p.m3u8\n'
+                 '#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720\n720p.m3u8\n'
+                 '#EXT-X-STREAM-INF:BANDWIDTH=5200000,RESOLUTION=1920x1080\n1080p.m3u8\n')
+        self.assertEqual(merge.variant_url(multi, 'https://example.com/x/master.m3u8', target_height=720),
+                         'https://example.com/x/720p.m3u8')
+        self.assertEqual(merge.variant_url(multi, 'https://example.com/x/master.m3u8', target_height=1080),
+                         'https://example.com/x/1080p.m3u8')
 
     def test_timeline_starts_near_live_edge_and_continues_by_sequence(self):
         timeline = merge.Timeline()
@@ -196,8 +204,14 @@ class MergeTest(unittest.TestCase):
         def fetch(url, *args, **kwargs):
             if 'primary' in url and state['down']: raise relay.urllib.error.URLError('down')
             name = 'a' if 'primary' in url else 'b'
-            if url.endswith('.m3u8'): return ('\n'.join(['#EXTM3U', '#EXT-X-TARGETDURATION:2', f'#EXT-X-MEDIA-SEQUENCE:{state["newest"] - 7}'] +
-                                       [f'#EXTINF:2,\n{name}{n:03d}.ts' for n in range(state['newest'] - 7, state['newest'] + 1)]) + '\n').encode()
+            if url.endswith('.m3u8'):
+                lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:2', f'#EXT-X-MEDIA-SEQUENCE:{state["newest"] - 7}']
+                for n in range(state['newest'] - 7, state['newest'] + 1):
+                    if state.get('dates'):
+                        lines.append(f'#EXT-X-PROGRAM-DATE-TIME:2026-10-29T20:00:{2 * n:02d}Z')
+                    lines.extend(['#EXTINF:2,', f'{name}{n:03d}.ts'])
+                return ('\n'.join(lines) + '\n').encode()
+            if name == 'a' and state.get('segments_down'): raise OSError('segment unavailable')
             return ts_with_pts(int(url[-6:-3]) * 180000 + (backup_offset if name == 'b' else 0))
         return fetch
 
@@ -264,17 +278,140 @@ class MergeTest(unittest.TestCase):
         session, _ = self.drive_blip(backup_offset=500 * 90000)
         self.assertEqual(session.active, 1)
 
+    def test_relay_returns_from_a_different_encoder_once_the_next_segment_is_ready(self):
+        server = relay.Relay()
+        self.addCleanup(server.close)
+        state = {'down': False, 'newest': 10, 'dates': True}
+        fetch = self.shared_clock_session(server, state, backup_offset=500 * 90000)
+        session = self.merged(fetch, server)
+        session.RETURN_AFTER = 0
+        with patch.object(relay, '_download', side_effect=fetch) as download:
+            session.pump()
+            state.update(down=True, newest=12)
+            self.reload(session); self.reload(session)
+            session.pump(session.steer())
+            self.assertEqual((session.active, session.timeline.last.name), (1, 'b012.ts'))
+            state.update(down=False, newest=14)
+            session.sources[0]['lagging'] = relay.time.monotonic()
+            self.reload(session)
+            state['segments_down'] = True
+            self.assertIsNone(session.steer())
+            self.assertEqual(session.active, 1)
+            state['segments_down'] = False
+            download.reset_mock()
+            session.pump(session.steer())
+            self.assertEqual([call.args[0] for call in download.call_args_list], ['https://primary.example/a013.ts'])
+            self.assertEqual((session.active, session.timeline.last.name), (0, 'a013.ts'))
+            self.assertIsNone(session.sources[0]['lagging'])
+            self.assertTrue(session.timeline.entries[-1][3])
+
+    def test_relay_returns_by_shared_segment_name_without_discontinuity(self):
+        server = relay.Relay()
+        self.addCleanup(server.close)
+        state = {'down': False, 'newest': 10}
+        def fetch(url, *args, **kwargs):
+            if 'primary' in url and state['down']: raise relay.urllib.error.URLError('down')
+            if url.endswith('.m3u8'):
+                lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:2', f'#EXT-X-MEDIA-SEQUENCE:{state["newest"] - 7}']
+                for n in range(state['newest'] - 7, state['newest'] + 1):
+                    lines.extend(['#EXTINF:2,', f'seg-{n:03d}.ts'])
+                return ('\n'.join(lines) + '\n').encode()
+            return ts_with_pts(int(url[-6:-3]) * 180000)
+        session = self.merged(fetch, server)
+        session.RETURN_AFTER = 0
+        with patch.object(relay, '_download', side_effect=fetch):
+            session.pump()
+            state.update(down=True, newest=12)
+            self.reload(session); self.reload(session)
+            session.pump(session.steer())
+            self.assertEqual((session.active, session.timeline.last.name), (1, 'seg-012.ts'))
+            state.update(down=False, newest=14)
+            session.sources[0]['lagging'] = relay.time.monotonic()
+            self.reload(session)
+            session.pump(session.steer())
+            self.assertEqual((session.active, session.timeline.last.name), (0, 'seg-013.ts'))
+            self.assertIsNone(session.sources[0]['lagging'])
+            self.assertFalse(session.timeline.entries[-1][3])
+
+    def test_relay_returns_from_lower_quality_different_encoder_aligned_by_clock_offset(self):
+        server = relay.Relay()
+        self.addCleanup(server.close)
+        state = {'down': False, 'newest': 10}
+        fetch = self.shared_clock_session(server, state, backup_offset=500 * 90000)
+        with patch.object(relay, '_download', side_effect=fetch), patch.object(relay.Merged, 'start'):
+            server.add_merged([('https://primary.example/live.m3u8', {}),
+                               ('https://backup.example/live.m3u8', {})], heights=[1080, 540])
+        session = next(iter(server.merged.values()))
+        session.RETURN_AFTER = 0
+        with patch.object(relay, '_download', side_effect=fetch):
+            session.pump()
+            state.update(down=True, newest=11)
+            self.reload(session); self.reload(session)
+            session.pump(session.steer())
+            self.assertEqual(session.active, 1)
+            self.assertIn(1, session.clock_offset)
+            last_num = int(session.timeline.last.name[1:4])
+            state.update(down=False, newest=15)
+            session.sources[0]['lagging'] = relay.time.monotonic()
+            self.reload(session)
+            session.pump(session.steer())
+            self.assertEqual(session.active, 0)
+            self.assertIsNone(session.sources[0]['lagging'])
+            # Returns at the exact next moment rather than cutting back or jumping to the live edge (15).
+            self.assertEqual(int(session.timeline.last.name[1:4]), last_num + 1)
+
+    def test_prepare_syncs_backup_master_playlist_variant_to_primary_height(self):
+        server = relay.Relay()
+        self.addCleanup(server.close)
+        def fetch(url, *args, **kwargs):
+            if url == 'https://primary.example/master.m3u8':
+                return b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720\n720p.m3u8\n'
+            if url == 'https://backup.example/master.m3u8':
+                return (b'#EXTM3U\n'
+                        b'#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720\n720p.m3u8\n'
+                        b'#EXT-X-STREAM-INF:BANDWIDTH=5200000,RESOLUTION=1920x1080\n1080p.m3u8\n')
+            return b'#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2,\nseg0.ts\n'
+        with patch.object(relay, '_download', side_effect=fetch), patch.object(relay.Merged, 'start'):
+            _, usable = server.add_merged([('https://primary.example/master.m3u8', {}),
+                                           ('https://backup.example/master.m3u8', {})])
+        session = next(iter(server.merged.values()))
+        self.assertEqual(usable, 2)
+        self.assertEqual(session.sources[0]['height'], 720)
+        self.assertEqual(session.sources[1]['height'], 720)
+        self.assertEqual(session.sources[1]['media'], 'https://backup.example/720p.m3u8')
+
+    def test_relay_returns_from_lagging_primary_on_shared_pts_clock_without_cooldown_wait(self):
+        server = relay.Relay()
+        self.addCleanup(server.close)
+        state = {'down': False, 'newest': 10}
+        fetch = self.shared_clock_session(server, state, backup_offset=0)
+        session = self.merged(fetch, server)
+        session.RETURN_AFTER = 0
+        with patch.object(relay, '_download', side_effect=fetch):
+            session.pump()
+            state.update(down=True, newest=12)
+            self.reload(session); self.reload(session)
+            session.pump(session.steer())
+            self.assertEqual((session.active, session.timeline.last.name), (1, 'b012.ts'))
+            state.update(down=False, newest=14)
+            # Mark primary as previously lagging (within 5-minute cooldown).
+            session.sources[0]['lagging'] = relay.time.monotonic()
+            self.reload(session)
+            session.pump(session.steer())
+            self.assertEqual((session.active, session.timeline.last.name), (0, 'a013.ts'))
+            self.assertIsNone(session.sources[0]['lagging'])
+
 class BackupSelectionTest(unittest.TestCase):
     def make_app(self):
         app = nba.App.__new__(nba.App)
         app.dual_stream, app.feed_context = True, 'live'
         app.hidden_feeds, app.manual_status, app.auto_checks, app.stream_notes = set(), {}, {}, {}
-        app.auto_speeds = {}
+        app.auto_speeds, app.auto_heights = {}, {}
         return app
 
     def test_backups_keep_the_broadcast_side_and_prefer_reachable_sources(self):
         app = self.make_app()
-        feed = lambda source, side, kind='direct': SimpleNamespace(source=source, side=side, kind=kind, url='u-' + source)
+        feed = lambda source, side, kind='direct': nba.Feed(source, source, side, 'u-' + source, kind)
         chosen = feed('A', 'home')
         away, unknown, ok_home, web = feed('B', 'away'), feed('C', 'unknown'), feed('D', 'home'), feed('E', 'home', 'web')
         app.feeds = [chosen, away, unknown, ok_home, web]

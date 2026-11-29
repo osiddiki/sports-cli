@@ -56,10 +56,18 @@ def _timestamp(text):
         return None
 
 
-def variant_url(text, base):
-    """Return the highest-bandwidth variant of a master playlist, or None for media playlists."""
+def _height(attrs):
+    resolution = attrs.get('RESOLUTION', '')
+    if 'x' in resolution.lower():
+        try: return int(resolution.lower().split('x', 1)[1])
+        except ValueError: return 0
+    return 0
+
+
+def parse_variants(text, base):
+    """Return [(height, bandwidth, url), ...] for a master playlist, or None for media playlists."""
     if '#EXT-X-STREAM-INF' not in text: return None
-    best, bandwidth = None, None
+    variants, info = [], None
     for raw in text.splitlines():
         line = raw.strip()
         if line.startswith('#EXT-X-MEDIA:'):
@@ -67,13 +75,30 @@ def variant_url(text, base):
             if attrs.get('TYPE') == 'AUDIO' and attrs.get('URI'):
                 raise Unsupported('separate audio renditions')
         elif line.startswith('#EXT-X-STREAM-INF:'):
-            try: bandwidth = int(_attributes(line[len('#EXT-X-STREAM-INF:'):]).get('BANDWIDTH') or 0)
+            attrs = _attributes(line[len('#EXT-X-STREAM-INF:'):])
+            try: bandwidth = int(attrs.get('BANDWIDTH') or 0)
             except ValueError: bandwidth = 0
-        elif line and not line.startswith('#') and bandwidth is not None:
-            if best is None or bandwidth > best[0]: best = (bandwidth, urllib.parse.urljoin(base, line))
-            bandwidth = None
-    if not best: raise Unsupported('master playlist has no variants')
-    return best[1]
+            info = (_height(attrs), bandwidth)
+        elif line and not line.startswith('#') and info is not None:
+            variants.append((info[0], info[1], urllib.parse.urljoin(base, line)))
+            info = None
+    if not variants: raise Unsupported('master playlist has no variants')
+    return variants
+
+
+def choose_variant(variants, target_height=None):
+    """Pick the variant matching target_height when known, else the highest bandwidth."""
+    if target_height:
+        sized = [v for v in variants if v[0] > 0]
+        if sized:
+            return min(sized, key=lambda v: (abs(v[0] - target_height), v[0] < target_height, -v[1]))
+    return max(variants, key=lambda v: (v[1], v[0]))
+
+
+def variant_url(text, base, target_height=None):
+    """Return the chosen variant URL of a master playlist, or None for media playlists."""
+    variants = parse_variants(text, base)
+    return choose_variant(variants, target_height)[2] if variants else None
 
 
 def parse_media(text, base):
@@ -167,13 +192,41 @@ class Timeline:
         self.cursor = {}           # source index -> last committed source sequence
         self.last = None           # last committed Segment
         self.last_source = None
+        self.seen_names = []       # recent segment names at or before self.last on the active timeline
         self.edge_gap, self.edge_time = 0.0, time.monotonic()
+
+    def _remember_name(self, name):
+        if name not in self.seen_names:
+            self.seen_names.append(name)
+            if len(self.seen_names) > 48:
+                self.seen_names = self.seen_names[-48:]
 
     def observe(self, index, playlist):
         """Track how far the output trails its source's live edge."""
         if index != self.last_source or self.last is None: return
         self.edge_gap = sum(s.duration for s in playlist.segments if s.seq > self.last.seq)
         self.edge_time = time.monotonic()
+        for s in playlist.segments:
+            if s.seq <= self.last.seq:
+                self._remember_name(s.name)
+
+    def next_by_name(self, playlist):
+        """Find the exact next segment by shared segment name while the current stream still works."""
+        if self.last is None or self.gap:
+            return None
+        names = [s.name for s in playlist.segments]
+        if self.last.name not in names:
+            return None
+        index = names.index(self.last.name) + 1
+        return playlist.segments[index] if index < len(playlist.segments) else None
+
+    def next_by_program_date(self, playlist):
+        """Find an adjacent segment for an optional switch while the current stream still works."""
+        if self.last is None or self.last.pdt is None or self.gap:
+            return None
+        end = self.last.pdt + self.last.duration
+        tolerance = min(.25, self.last.duration / 4)
+        return next((s for s in playlist.segments if s.pdt is not None and abs(s.pdt - end) <= tolerance), None)
 
     def plan(self, index, playlist):
         """Segments to download next from this source, with their discontinuity flags."""
@@ -190,11 +243,19 @@ class Timeline:
         if self.last.name in names:
             following = segments[names.index(self.last.name) + 1:]
             return [(s, s.discontinuity) for s in following]
+        if any(name in self.seen_names for name in names):
+            # Same segment-name timeline, but this source has not published self.last yet: wait instead of repeating.
+            return []
         if self.last.pdt is not None and all(s.pdt is not None for s in segments):
             end = self.last.pdt + self.last.duration - .25
+            window = max(30, 4 * playlist.target)
             following = [s for s in segments if s.pdt >= end]
-            if following and following[0].pdt - end < max(30, 4 * playlist.target):
-                return [(s, i == 0 or s.discontinuity) for i, s in enumerate(following)]
+            if following:
+                if following[0].pdt - end < window:
+                    return [(s, i == 0 or s.discontinuity) for i, s in enumerate(following)]
+            elif 0 <= end - segments[-1].pdt < window:
+                # Same program-date clock, but the next moment is not published yet: wait instead of repeating.
+                return []
         # No shared names or clocks: keep the same distance from the live edge.
         gap = self.edge_gap + (time.monotonic() - self.edge_time)
         position, remaining = len(segments) - 1, segments[-1].duration
@@ -221,7 +282,10 @@ class Timeline:
         discontinuity = discontinuity or self.gap; self.gap = False
         self.entries.append((self.next_seq, key, segment.duration, bool(discontinuity and self.entries), key_url, key_iv))
         self.next_seq += 1
+        if index != self.last_source and discontinuity:
+            self.seen_names.clear()
         self.cursor[index], self.last, self.last_source = segment.seq, segment, index
+        self._remember_name(segment.name)
         while len(self.entries) > self.keep:
             if self.entries.pop(0)[3]: self.dropped_discontinuities += 1
 

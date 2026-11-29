@@ -360,6 +360,14 @@ def smoothness(speed):
     return 1 if speed is None else 0 if speed >= 2 else 1 if speed >= 1.2 else 2
 
 
+def backup_rank(feed, chosen, status, height, speed):
+    """Keep enough download headroom for live playback, then prefer a sharper picture."""
+    pace = smoothness(speed)
+    failed = status == 'Failed' or (isinstance(status, str) and status.startswith('HTTP '))
+    return (failed, pace == 2, status != 'OK', feed.side != chosen.side, pace,
+            -(height or listed_height(feed)), feed.kind == 'ppv')
+
+
 def describe_feed(feed, record=None, automatic=None):
     """Turn provider-specific labels into consistent, readable stream rows."""
     parts = [part.strip() for part in feed.label.split('|') if part.strip()]
@@ -2797,7 +2805,9 @@ class App:
                     if result is None:
                         raise
                 else:
-                    if pending: url, headers = self.merge_backup(url, headers, pending)
+                    if pending:
+                        primary_height = self.auto_heights.get(id(feed)) or (listed_height(feed) if hasattr(feed, 'label') else 0)
+                        url, headers = self.merge_backup(url, headers, pending, primary_height=primary_height)
                     if action == 'play' and context == 'replay':
                         # Fetch the replay's playlist here, off the screen thread; play() reads it for the timeline.
                         try: self.replay_manifests = {url: timeline.media_playlist(url, headers)}
@@ -2842,19 +2852,18 @@ class App:
     def backup_candidates(self, feed):
         """Other live sources for the same broadcast side, reachable ones first."""
         if not self.dual_stream or self.feed_context not in ('live', 'tv') or feed.kind == 'web': return []
-        def status(item): return self.manual_status.get(id(item), self.auto_checks.get(id(item)))
+        def rank(item):
+            identity = id(item)
+            status = self.manual_status.get(identity, self.auto_checks.get(identity))
+            return backup_rank(item, feed, status, self.auto_heights.get(identity), self.auto_speeds.get(identity))
         # A home and an away feed have different commentary, so never splice between them.
         options = [item for item in self.feeds if item is not feed and id(item) not in self.hidden_feeds
                    and item.kind != 'web' and item.url != feed.url
                    and (feed.side == 'unknown' or item.side in (feed.side, 'unknown'))]
-        # PPV sources resolve through the slower local resolver, so try them after other sources.
-        options.sort(key=lambda item: (status(item) != 'OK', item.side != feed.side,
-                                       isinstance(status(item), str) and status(item).startswith('HTTP '),
-                                       smoothness(self.auto_speeds.get(id(item))),
-                                       item.kind == 'ppv'))
+        options.sort(key=rank)
         return options[:2]
 
-    def merge_backup(self, url, headers, pending, budget=10, grace=3):
+    def merge_backup(self, url, headers, pending, budget=10, grace=3, primary_height=None, backup_heights=None):
         """Serve the selected source with the backup that lines up with it best.
 
         Waits for the first backup to resolve, then a short grace for the rest, so a source from the
@@ -2871,8 +2880,18 @@ class App:
         if not found: return url, headers
         found.sort(key=order.index)
         sources = [(url, headers)] + [future.result() for future in found]
+        heights = [primary_height or None] + [
+            ((backup_heights.get(id(futures[future])) if backup_heights else self.auto_heights.get(id(futures[future])))
+             or (listed_height(futures[future]) if hasattr(futures[future], 'label') else 0) or None)
+            for future in found
+        ]
         relay = self.get_relay()
-        try: merged, usable = relay.add_merged(sources)
+        try:
+            if any(heights):
+                try: merged, usable = relay.add_merged(sources, heights=heights)
+                except TypeError: merged, usable = relay.add_merged(sources)
+            else:
+                merged, usable = relay.add_merged(sources)
         except (OSError, ValueError, DependencyError): return url, headers
         if not merged or usable < 2: return url, headers
         kept = getattr(relay, 'kept', lambda _: None)(merged) or [0, 1]

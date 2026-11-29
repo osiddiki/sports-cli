@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import datetime as dt
+import gzip
 import hashlib
 import http.server
 import json
@@ -20,13 +21,16 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+from collections import OrderedDict
 
 from . import app, relay, remote, tv
 
 PORT = 8765
 MIN_VISIBLE = 5
 CHANNEL_TTL = 600
+PROXY_LIMIT = 8000
 URI_ATTRIBUTE = re.compile(r'URI="([^"]+)"')
+COMPRESSIBLE_ROUTES = {'api/leagues', 'api/games', 'api/channels', 'api/sources'}
 
 
 class Listing:
@@ -65,7 +69,7 @@ class Web:
         self.token, self.config = token, config
         self.player = app.App(None, config)
         self.lock = threading.Lock()
-        self.listings, self.proxied = {}, {}
+        self.listings, self.proxied = {}, OrderedDict()
         self.games, self.channels = {}, (0, [])
         self.checks = concurrent.futures.ThreadPoolExecutor(6)
         self.remote = None
@@ -146,7 +150,11 @@ class Web:
         pending = [(pool.submit(self.player.resolve_feed, found.feeds[i]), found.feeds[i]) for i in backups] if pool else []
         try:
             url, headers = self.player.resolve_feed(feed)
-            if pending: url, headers = self.player.merge_backup(url, headers, pending)
+            if pending:
+                primary_height = found.checks.get(index, (None, None, None))[1] or app.listed_height(feed)
+                backup_heights = {id(found.feeds[i]): found.checks.get(i, (None, None, None))[1] for i in backups}
+                url, headers = self.player.merge_backup(
+                    url, headers, pending, primary_height=primary_height, backup_heights=backup_heights)
         except Exception as exc:
             found.checks[index] = ('Failed', None, None)
             raise RuntimeError(f'Source unavailable: {exc}') from exc
@@ -162,20 +170,23 @@ class Web:
         feed = found.feeds[index]
         options = [i for i, item in enumerate(found.feeds) if i != index and not found.failed(i) and item.url != feed.url
                    and (feed.side == 'unknown' or item.side in (feed.side, 'unknown'))]
-        options.sort(key=lambda i: (found.checks.get(i, ('',))[0] != 'OK', found.feeds[i].side != feed.side,
-                                    found.feeds[i].kind == 'ppv'))
+        options.sort(key=lambda i: app.backup_rank(found.feeds[i], feed, *found.checks.get(i, (None, None, None))))
         return options[:2]
 
     def register(self, url, headers, suffix):
         key = hashlib.sha256(json.dumps([url, headers], sort_keys=True).encode()).hexdigest()[:32]
         with self.lock:
-            if len(self.proxied) > 8000: self.proxied.clear()
             self.proxied[key] = (url, dict(headers))
+            self.proxied.move_to_end(key)
+            if len(self.proxied) > PROXY_LIMIT:
+                self.proxied.popitem(last=False)
         return f'/{self.token}/p/{key}{suffix}'
 
     def proxy(self, key):
-        with self.lock: target = self.proxied.get(key)
-        if not target: raise KeyError('stream expired; choose the source again')
+        with self.lock:
+            target = self.proxied.get(key)
+            if not target: raise KeyError('stream expired; choose the source again')
+            self.proxied.move_to_end(key)
         url, headers = target
         data = relay._download(url, headers=headers, timeout=20)
         if data.lstrip()[:7] == b'#EXTM3U':
@@ -233,8 +244,22 @@ def start(config, host='0.0.0.0', port=PORT):
         protocol_version = 'HTTP/1.1'
         def log_message(self, *args): pass
 
-        def reply(self, status, body, kind):
+        def reply(self, status, body, kind, *, compress=False):
+            encoding = None
+            if compress and len(body) >= 1024:
+                for value in self.headers.get('Accept-Encoding', '').lower().split(','):
+                    name, _, quality = value.strip().partition(';')
+                    if name.strip() == 'gzip':
+                        quality = quality.strip().removeprefix('q=')
+                        try: accepts_gzip = not quality or float(quality) > 0
+                        except ValueError: accepts_gzip = False
+                        if accepts_gzip:
+                            body = gzip.compress(body, compresslevel=3, mtime=0)
+                            encoding = 'gzip'
+                        break
             self.send_response(status); self.send_header('Content-Type', kind)
+            if compress: self.send_header('Vary', 'Accept-Encoding')
+            if encoding: self.send_header('Content-Encoding', encoding)
             self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Length', str(len(body)))
             self.end_headers(); self.wfile.write(body)
 
@@ -245,7 +270,7 @@ def start(config, host='0.0.0.0', port=PORT):
                 return self.reply(404, b'Not found', 'text/plain')
             path, query = parts.path[len(prefix):], dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
             try:
-                if path in ('', 'index.html'): return self.reply(200, PAGE.encode(), 'text/html; charset=utf-8')
+                if path in ('', 'index.html'): return self.reply(200, PAGE.encode(), 'text/html; charset=utf-8', compress=True)
                 if path == 'manifest.json': return self.reply(200, MANIFEST.encode(), 'application/manifest+json')
                 if path.startswith('p/'):
                     body, kind = web.proxy(path[2:].split('.')[0])
@@ -259,7 +284,7 @@ def start(config, host='0.0.0.0', port=PORT):
                           'api/app/key': lambda: web.screen().key(query['k'], query.get('text')),
                           'api/app/exit': lambda: web.screen().exited(int(query.get('code', 0)))}
                 if path not in routes: return self.reply(404, b'Not found', 'text/plain')
-                self.reply(200, json.dumps(routes[path]()).encode(), 'application/json')
+                self.reply(200, json.dumps(routes[path]()).encode(), 'application/json', compress=path in COMPRESSIBLE_ROUTES)
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as exc:  # noqa: BLE001 - report every failure to the page
@@ -333,14 +358,27 @@ video{width:100%;background:#000;border-radius:12px;aspect-ratio:16/9;display:no
 <header><button id="back" onclick="history.back()">&larr;</button><h1 id="title">Sports</h1>
 <a class="tab" id="tab-sports" href="#/">Sports</a><a class="tab" id="tab-tv" href="#/tv">TV</a></header>
 <main><video id="video" controls playsinline autoplay></video><div id="status"></div><div id="view"></div></main>
-<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
 <script>
 const view = document.getElementById('view'), statusLine = document.getElementById('status'), video = document.getElementById('video');
 let hls = null, timer = null, channels = null, showFailed = false, route = 0;
+let playback = null;
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 async function api(path) {
   const r = await fetch(path); const data = await r.json().catch(() => ({error: 'Bad reply'}));
   if (!r.ok) throw new Error(data.error || r.status); return data;
+}
+let hlsLibrary;
+function browserHls() {
+  const safari = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Safari\//.test(navigator.userAgent) && !/Chrome|Chromium|Android/.test(navigator.userAgent));
+  if (safari) return Promise.resolve(null);
+  if (!hlsLibrary) hlsLibrary = new Promise(resolve => {
+    const script = document.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js';
+    script.onload = () => resolve(window.Hls);
+    script.onerror = () => { script.remove(); hlsLibrary = null; resolve(null); };
+    document.head.append(script);
+  });
+  return hlsLibrary;
 }
 function frame(title, back, tab) {
   document.getElementById('title').textContent = title;
@@ -349,24 +387,85 @@ function frame(title, back, tab) {
   document.getElementById('tab-tv').classList.toggle('on', tab === 'tv');
 }
 function stop() {
-  if (hls) { hls.destroy(); hls = null; }
+  clearTimeout(playback?.retryTimer);
+  playback = null;
+  clearHls();
   video.pause(); video.removeAttribute('src'); video.load(); video.style.display = 'none';
 }
+function clearHls() {
+  const previous = hls;
+  hls = null;
+  previous?.destroy();
+}
 function say(text) { statusLine.textContent = text || ''; }
+function requestPlayback(session) {
+  video.play().catch(error => {
+    if (playback === session && error.name === 'NotAllowedError') say('Tap play to continue.');
+  });
+}
+
+function retryPlayback(session, restart) {
+  if (playback !== session || (session.started && video.paused && !video.error)) return;
+  if (session.probing) {
+    clearTimeout(session.retryTimer);
+    session.retryTimer = null;
+    session.probing = false;
+    restart = true;
+  }
+  if (session.retryTimer) return;
+  if (session.retries >= 5) { say('The stream stopped. Try another source.'); return; }
+  const delay = 500 * (2 ** session.retries++);
+  session.healthySince = null;
+  say('Stream interrupted. Reconnecting...');
+  session.retryTimer = setTimeout(() => {
+    session.retryTimer = null;
+    if (playback !== session || (session.started && video.paused && !video.error)) return;
+    if (hls && !restart) {
+      const position = video.currentTime;
+      session.probing = true;
+      session.retryTimer = setTimeout(() => {
+        session.retryTimer = null;
+        session.probing = false;
+        if (video.currentTime < position + 0.25) retryPlayback(session, true);
+      }, 5000);
+      hls.startLoad();
+      return;
+    }
+    if (hls) { clearHls(); startHls(session); }
+    else video.load();
+    requestPlayback(session);
+  }, delay);
+}
+
+function startHls(session) {
+  const Hls = session.Hls;
+  const player = hls = new Hls({liveSyncDurationCount: 3});
+  player.on(Hls.Events.ERROR, (_, error) => {
+    if (hls !== player || !error.fatal) return;
+    const restart = error.type !== Hls.ErrorTypes.NETWORK_ERROR ||
+      error.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR || error.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT;
+    retryPlayback(session, restart);
+  });
+  player.loadSource(session.url);
+  player.attachMedia(video);
+}
 
 async function sports(league) {
   league = league || localStorage.getItem('league') || 'nba';
   try { localStorage.setItem('league', league); } catch (e) {}
   frame('Sports', false, 'sports'); stop();
-  const leagues = await api('api/leagues');
-  view.innerHTML = '<div class="chips">' + leagues.map(l => `<a href="#/league/${l.id}"><button class="${l.id === league ? 'tab on' : ''}">${esc(l.name)}</button></a>`).join('') + '</div><div id="games" class="muted">Loading games...</div>';
-  const list = document.getElementById('games'), mine = route;
+  view.innerHTML = '<div class="chips"></div><div id="games" class="muted">Loading games...</div>';
+  const chips = view.querySelector('.chips'), list = document.getElementById('games'), mine = route;
+  api('api/leagues').then(leagues => {
+    if (mine !== route) return;
+    chips.innerHTML = leagues.map(l => `<a href="#/league/${l.id}"><button class="${l.id === league ? 'tab on' : ''}">${esc(l.name)}</button></a>`).join('');
+    chips.querySelector('.on')?.scrollIntoView({inline: 'center', block: 'nearest'});
+  }).catch(() => { if (mine === route) chips.textContent = 'Could not load leagues.'; });
   try {
     const games = await api('api/games?league=' + league); if (mine !== route) return;
     list.className = '';
     list.innerHTML = games.length ? games.map(g => `<a class="row" href="#/game/${league}/${g.id}"><div class="t">${g.state === 'live' ? '<span class="live">LIVE</span>' : ''}${esc(g.title)}</div><div class="s">${new Date(g.start).toLocaleString([], {weekday:'short', hour:'numeric', minute:'2-digit'})}${g.tv ? ' · ' + esc(g.tv) : ''}</div></a>`).join('')
       : '<p class="muted">No live or upcoming games today.</p>';
-    document.querySelector('.chips .on')?.scrollIntoView({inline: 'center', block: 'nearest'});
   } catch (e) { list.textContent = 'Could not load games: ' + e.message; }
 }
 
@@ -409,22 +508,37 @@ async function sources(query, title, tab) {
 
 async function play(query, i, button) {
   stop(); say('Opening ' + button.querySelector('.t').textContent + '...');
-  const mine = route;
+  const session = playback = {retries: 0};
   try {
-    const data = await api('api/play?' + query + '&i=' + i);
-    if (mine !== route) return;
-    video.style.display = 'block';
-    // Safari (every iPhone browser) plays HLS itself; elsewhere hls.js copes better with live playlists.
-    const safari = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Safari\//.test(navigator.userAgent) && !/Chrome|Chromium|Android/.test(navigator.userAgent));
-    if (!safari && window.Hls && Hls.isSupported()) { hls = new Hls({liveSyncDurationCount: 3}); hls.loadSource(data.url); hls.attachMedia(video); }
-    else if (video.canPlayType('application/vnd.apple.mpegurl')) { video.src = data.url; }
+    const [data, Hls] = await Promise.all([api('api/play?' + query + '&i=' + i), browserHls()]);
+    if (playback !== session) return;
+    session.url = data.url;
+    session.note = data.note;
+    if (Hls?.isSupported()) { session.Hls = Hls; startHls(session); }
+    else if (video.canPlayType('application/vnd.apple.mpegurl')) video.src = data.url;
     else { say('This browser cannot play HLS video.'); return; }
-    video.play().catch(() => {});
-    say('Playing' + (data.note ? '. ' + data.note : '.'));
+    video.style.display = 'block';
+    requestPlayback(session);
     scrollTo({top: 0, behavior: 'smooth'});
-  } catch (e) { say(e.message + ' Try another source.'); refresh(); }
+  } catch (e) {
+    if (playback === session) { say(e.message + ' Try another source.'); refresh(); }
+  }
 }
-video.addEventListener('error', () => say('The player stopped. Try another source.'));
+video.addEventListener('error', () => {
+  if (!playback?.url || hls || !video.error) return;
+  if (video.error.code === MediaError.MEDIA_ERR_NETWORK) retryPlayback(playback, true);
+  else say('The player stopped. Try another source.');
+});
+video.addEventListener('playing', () => {
+  if (!playback?.url) return;
+  playback.started = true;
+  say('Playing' + (playback.note ? '. ' + playback.note : '.'));
+});
+video.addEventListener('timeupdate', () => {
+  if (!playback?.retries || video.paused) return;
+  playback.healthySince ??= video.currentTime;
+  if (video.currentTime - playback.healthySince >= 15) playback.retries = 0;
+});
 
 function go() {
   route++; clearTimeout(timer); say('');

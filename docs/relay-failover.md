@@ -12,22 +12,29 @@ switches and skips, up to 6 segments with the backup one segment behind).
 | Sources share | Verdict |
 |---|---|
 | Video timestamps (same encoder) | Holds: the relay realigns to the next moment or waits |
-| Segment names | **Can repeat** when the backup has not yet published the segment that was playing |
-| Program dates | **Can repeat** when the backup has not yet published the next moment |
+| Segment names | Holds: the relay continues after the last name or waits when the backup trails |
+| Program dates | Holds: the relay continues at the next moment or waits when the backup trails |
 | Nothing | Can repeat or skip ahead |
 
-The repeats come from one fallback: when the new source has not published the matching
-segment yet, `Timeline.plan()` keeps the same distance from the live edge instead of
-waiting. `tests/test_relay_model.py` replays these paths on the real code.
+When a switch happens between sources sharing segment names or program dates and the new
+source has not published the next moment yet, `Timeline.plan()` waits instead of falling
+back to the live edge. `tests/test_relay_model.py` replays these paths on the real code.
 
 ## Slow sources and switching back
 
 `Merged.steer()` makes every switch decision. Besides a stalled source, it leaves one whose last two
 segments each took longer to download than they last: the playlist still advances, so the source looks
-healthy, but the player's buffer drains. A source left that way is not switched back to for speed for five
-minutes. Once the chosen source has been healthy for 30 s, playback returns to it, but only from a backup
-whose timestamps matched it (`Merged.exact`), because only then is the return exact. The model's
-`Return` action covers that move, and every rule still holds.
+healthy, but the player's buffer drains. Once the chosen source's playlist has been healthy for 30 s,
+the relay can return from a backup on the same transport-stream clock. A source marked slow has a
+five-minute cooldown on that fast path.
+
+Background probing (`Merged.verified_return()`) lets the relay return cleanly without waiting on the
+cooldown: it finds the original feed's next segment by shared segment name, program date, or
+transport-stream timestamp, downloads it while the backup keeps playing, and switches back if it
+arrives faster than real time with headroom. When a backup is lower resolution than the primary and
+comes from a different encoder, the relay still probes the primary using the observed clock offset
+from the original switch so playback does not stay stuck on lower quality.
+The model's `Return` action represents the already-downloaded segment as an immediate commit.
 
 On a live NBA game (2026-11-04, StreamFree 1080p with its 540p copy as backup), a source made slower than
 real time used to stall mpv about 10 s in 75 s with no switch, and a 15 s outage left playback on 540p for

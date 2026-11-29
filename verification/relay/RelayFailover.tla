@@ -13,8 +13,9 @@
      Fail, Recover  Merged.healthy() turning false or true for a source, or Merged.steer()
                     finding the active source slower than real time ("falling behind")
      Switch         Merged.switch(): the active source is unhealthy, the other is healthy
-     Return         Merged.steer(): back to the chosen source once it is steady, only from a
-                    backup whose timestamps matched it (Merged.exact)
+     Return         Merged.steer(): back to the chosen source once it is steady, from a
+                    backup whose timestamps matched it (Merged.exact), or with the next
+                    segment matched by segment name or program date and already downloaded
      PumpSame       Timeline.plan() continuing by cursor on the source last used
      PumpResume     Timeline.plan() + Merged.align() after a switch: by segment name,
                     program date, transport-stream timestamp (merge.realign), or,
@@ -55,10 +56,12 @@ Init ==
     /\ last = 0 /\ lastFrom = "none"
     /\ skipped = FALSE /\ repeat = FALSE /\ jump = FALSE
 
-Commit(m) ==
+CommitFrom(m, source) ==
     /\ repeat' = (repeat \/ (last > 0 /\ m <= last))
     /\ jump' = (jump \/ (last > 0 /\ m > last + 1 /\ ~skipped))
-    /\ last' = m /\ lastFrom' = active /\ skipped' = FALSE
+    /\ last' = m /\ lastFrom' = source /\ skipped' = FALSE
+
+Commit(m) == CommitFrom(m, active)
 
 Publish ==
     /\ edge < Moments
@@ -80,12 +83,18 @@ Switch ==
     /\ \E s \in Sources \ {active} : healthy[s] /\ active' = s
     /\ UNCHANGED <<edge, healthy, last, lastFrom, skipped, repeat, jump>>
 
-\* Back to the chosen source while the backup still works. The relay only does this
-\* from a backup that Merged.align() found on the same clock, which is the "pts" case.
+\* Back to the chosen source while the backup still works. With a shared clock,
+\* the next PumpResume waits for the segment. With shared segment names or program
+\* dates, steer switches only when that precise segment is already downloaded, then
+\* pump commits it.
 Return ==
-    /\ Resume = "pts" /\ active = "backup" /\ healthy["main"]
+    /\ active = "backup" /\ healthy["main"]
     /\ active' = "main"
-    /\ UNCHANGED <<edge, healthy, last, lastFrom, skipped, repeat, jump>>
+    /\ UNCHANGED <<edge, healthy>>
+    /\ \/ /\ Resume = "pts"
+          /\ UNCHANGED <<last, lastFrom, skipped, repeat, jump>>
+       \/ /\ Resume \in {"names", "pdt"} /\ last > 0 /\ ~skipped /\ last + 1 <= Published("main")
+          /\ CommitFrom(last + 1, "main")
 
 \* Nothing committed yet: start up to three segments behind the live edge.
 Start ==
@@ -103,10 +112,10 @@ PumpSame ==
     /\ UNCHANGED <<edge, healthy, active>>
 
 \* First commit from a source after a switch, as Timeline.plan() chooses it:
-\*  - "names": the segment after the last one's name, if the new source lists that
-\*    name (waiting while the next is unpublished); otherwise the fallbacks below.
-\*  - "pdt": the first segment at or after the last one's end, if published;
-\*    otherwise the live-edge fallback (it does not wait).
+\*  - "names": the segment after the last one's name, waiting while the new source
+\*    still trails on the same naming timeline.
+\*  - "pdt": the first segment at or after the last one's end, waiting while the new
+\*    source is on the same clock and has not published the next moment yet.
 \*  - "edge": keep the same distance from the live edge, which can land early or late.
 \*  - "pts": whatever the plan, Merged.align() realigns on transport-stream
 \*    timestamps to the moment after the last one, and waits until it is published.
@@ -114,9 +123,8 @@ EdgePick(m) == m >= Published(active) - 1
 
 Resumes(m) ==
     CASE Resume = "pts"   -> m = last + 1
-      [] Resume = "names" -> IF BuggyResume THEN m = last
-                             ELSE IF last <= Published(active) THEN m = last + 1 ELSE EdgePick(m)
-      [] Resume = "pdt"   -> IF last + 1 <= Published(active) THEN m = last + 1 ELSE EdgePick(m)
+      [] Resume = "names" -> IF BuggyResume THEN m = last ELSE m = last + 1
+      [] Resume = "pdt"   -> m = last + 1
       [] Resume = "edge"  -> EdgePick(m)
 
 PumpResume ==

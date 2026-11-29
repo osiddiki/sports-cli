@@ -11,7 +11,7 @@ fi
 [ "$(shasum -a 256 "$JAR" | cut -d' ' -f1)" = "$SUM" ] || { echo "tla2tools.jar checksum mismatch: $JAR"; exit 1; }
 status=0
 # model:config:expected   "holds" or the first rule TLC reports broken
-for case in RelayFailover:pts:holds RelayFailover:names:NoRepeat RelayFailover:pdt:NoRepeat RelayFailover:edge:NoRepeat \
+for case in RelayFailover:pts:holds RelayFailover:names:holds RelayFailover:pdt:holds RelayFailover:edge:NoRepeat \
             RelayFailover:broken:NoRepeat BackupChoice:choice:holds BackupChoice:waitforall:StartsOnTime \
             BackupChoice:firstready:KeepsTheOneThatLinesUp; do
   model=${case%%:*}; rest=${case#*:}; config=${rest%%:*}; expected=${rest#*:}

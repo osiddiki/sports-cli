@@ -180,7 +180,9 @@ Choose Live TV in Home's menu (or press `4`), or start with `./sports-cli --tv`.
 
 ### Backup sources
 
-When you play a live game, the app also resolves up to two other sources for the same broadcast side. It prefers sources that passed a check and can download video faster than it plays. The local relay on `127.0.0.1` keeps the backup that lines up best with your choice and downloads each segment before handing it to the player. If your source freezes, stops listing new segments, fails a segment, or downloads slower than the game plays, the relay can continue from the backup. Once your source has worked again for 30 seconds, playback returns to it when the backup shares its video clock. Independently encoded sources can show a short picture change, and if their clocks are unrelated mpv's time display jumps at the switch.
+When you play a live game, the app also resolves up to two other sources for the same broadcast side. It favors sources with enough download speed for live playback. Among backups with similar speed, it prefers the sharper picture, and for multi-variant playlists it matches the primary stream's resolution. The local relay on `127.0.0.1` keeps a backup that lines up with your choice when available and downloads each segment before handing it to the player.
+
+If your source freezes, stops listing new segments, fails a segment, or downloads slower than the game plays, the relay can continue from the backup. After the original feed's playlist has advanced reliably for 30 seconds, the relay can switch back on a shared video clock, shared segment names, or program dates once it verifies the next segment downloads at playback speed. If playback had to fall back to a lower-resolution stream, it also probes and returns to the higher-resolution primary once it is steady again. If the relay cannot line up a return to an equal-quality backup, it keeps the backup playing. To try the original feed yourself, choose it again from Streams. In mpv, press `q` to return to Streams first.
 
 If a selected live feed fails to resolve, playback can start from a backup that has resolved in the meantime.
 
