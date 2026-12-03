@@ -402,7 +402,8 @@ def start(config, host='0.0.0.0', port=PORT):
 
         def do_POST(self):
             self.extra = []
-            path = urllib.parse.urlsplit(self.path).path
+            try: path = urllib.parse.urlsplit(self.path).path
+            except ValueError: path = ''
             if not auth.enabled:
                 self.close_connection = True
                 return self.reply(404, b'Not found', 'text/plain')
@@ -449,7 +450,7 @@ def start(config, host='0.0.0.0', port=PORT):
             if compress: self.send_header('Vary', 'Accept-Encoding')
             if encoding: self.send_header('Content-Encoding', encoding)
             self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Length', str(len(body)))
-            self.send_header('X-Content-Type-Options', 'nosniff'); self.send_header('Referrer-Policy', 'no-referrer')
+            self.send_header('X-Content-Type-Options', 'nosniff'); self.send_header('Referrer-Policy', 'same-origin')
             if auth.enabled: self.send_header('X-Frame-Options', 'DENY')
             for header in self.extra:
                 name, _, value = header.partition(': ') if header.startswith('Retry-After') else ('Set-Cookie', '', header)
@@ -458,7 +459,10 @@ def start(config, host='0.0.0.0', port=PORT):
 
         def do_GET(self):
             self.extra = []
-            parts = urllib.parse.urlsplit(self.path)
+            try: parts = urllib.parse.urlsplit(self.path)
+            except ValueError:
+                self.close_connection = True
+                return self.reply(400, b'Bad request', 'text/plain')
             prefix = f'/{token}/'
             if auth.enabled:
                 if not self.secure_transport():

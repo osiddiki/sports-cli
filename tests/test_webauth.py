@@ -260,6 +260,15 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(response.status, 400); self.assertNotIn(b'password', data)
         self.assertEqual(self.request('GET', '/', headers={'X-Forwarded-Proto': 'http'})[0].status, 400)
 
+    def test_forms_keep_the_origin_header_and_bad_targets_get_a_400(self):
+        response, _ = self.request('GET', '/')
+        self.assertEqual(response.headers['Referrer-Policy'], 'same-origin')
+        import socket
+        for method, status in (('GET', b'400'), ('POST', b'404')):
+            with socket.create_connection(('127.0.0.1', self.port), timeout=10) as raw:
+                raw.sendall(f'{method} http://[bad/ HTTP/1.1\r\nHost: x\r\nX-Forwarded-Proto: https\r\nContent-Length: 0\r\n\r\n'.encode())
+                self.assertIn(status, raw.recv(200).split(b'\r\n')[0])
+
     def test_oversized_body_is_rejected(self):
         response, _ = self.request('POST', '/login', 'password=' + 'a' * 10000, HTTPS)
         self.assertEqual(response.status, 413)
