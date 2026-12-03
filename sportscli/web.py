@@ -9,6 +9,10 @@ from __future__ import annotations
 import concurrent.futures
 import datetime as dt
 import gzip
+import hmac
+import ipaddress
+import html
+import http.cookies
 import hashlib
 import http.client
 import http.server
@@ -24,7 +28,7 @@ import urllib.error
 import urllib.parse
 from collections import OrderedDict
 
-from . import app, providers, relay, remote, tv
+from . import app, providers, relay, remote, tv, webauth
 
 PORT = 8765
 MIN_VISIBLE = 5
@@ -297,6 +301,19 @@ def serve(config, host='0.0.0.0', port=PORT):
     return 0
 
 
+LOGIN = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><title>Sign in</title>
+<style>body{font:16px system-ui,sans-serif;background:#111;color:#eee;display:grid;place-items:center;min-height:100vh;margin:0}
+form{display:grid;gap:12px;width:min(320px,86vw)}input,button{font:inherit;padding:12px;border-radius:8px;border:1px solid #444;background:#222;color:#eee}
+button{background:#2a6df4;border:0}.err{color:#ff8080;margin:0}</style></head><body>
+<form method="post" action="/login"><h1>Sports</h1>__NOTE__
+<input type="password" name="password" placeholder="Password" autocomplete="current-password" autofocus required maxlength="256">
+<input type="hidden" name="csrf" value="__CSRF__"><button>Sign in</button></form></body></html>"""
+
+LOGOUT = """<form method="post" action="/logout" style="position:fixed;right:8px;bottom:8px;margin:0;opacity:.7">
+<input type="hidden" name="csrf" value="__CSRF__"><button style="font-size:12px;padding:4px 8px">Sign out</button></form>"""
+
+
 def start(config, host='0.0.0.0', port=PORT):
     """The phone page's server, bound but not yet serving, with its Web and its links. Raises OSError."""
     token = config.get('web_token')
@@ -304,10 +321,101 @@ def start(config, host='0.0.0.0', port=PORT):
         token = config['web_token'] = secrets.token_urlsafe(12)
         app.save_config(config)
     web = Web(config, token)
+    auth = webauth.Auth(app.CONFIG.parent)
+    if auth.enabled and not webauth.is_loopback(host):
+        web.close()
+        raise OSError('a password is set, so the page must stay on this computer behind an HTTPS tunnel: use --web-host 127.0.0.1')
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
         def log_message(self, *args): pass
+
+        def setup(self):
+            super().setup(); self.extra = []
+
+        def trusted_proxy(self):
+            return webauth.is_loopback(self.client_address[0])
+
+        def client_id(self):
+            forwarded = self.headers.get('CF-Connecting-IP', '').strip()
+            if self.trusted_proxy() and forwarded:
+                try: return str(ipaddress.ip_address(forwarded))
+                except ValueError: pass
+            return self.client_address[0]
+
+        def cookies(self):
+            jar = http.cookies.SimpleCookie()
+            try: jar.load(self.headers.get('Cookie', ''))
+            except http.cookies.CookieError: pass
+            return {name: morsel.value for name, morsel in jar.items()}
+
+        def cookie(self, name, value, max_age=None):
+            text = f'{name}={value}; Path=/; Secure; HttpOnly; SameSite=Strict'
+            return text + (f'; Max-Age={max_age}' if max_age is not None else '')
+
+        def redirect(self, location):
+            self.send_response(303); self.send_header('Location', location)
+            for cookie in self.extra: self.send_header('Set-Cookie', cookie)
+            self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Length', '0')
+            self.end_headers()
+
+        def login_page(self, status=200, message='', wait=0):
+            csrf = secrets.token_urlsafe(24)
+            self.extra.append(self.cookie(webauth.CSRF_COOKIE, csrf))
+            note = f'<p class="err">{html.escape(message)}</p>' if message else ''
+            body = LOGIN.replace('__NOTE__', note).replace('__CSRF__', csrf).encode()
+            if wait: self.extra.append(f'Retry-After: {wait}')
+            self.reply(status, body, 'text/html; charset=utf-8')
+
+        def authenticate(self):
+            """True when the request carries a live session; otherwise sends the login page or a redirect."""
+            session = self.cookies().get(webauth.SESSION_COOKIE, '')
+            valid, renewed = auth.check_session(session)
+            if not valid: return False
+            if renewed: self.extra.append(self.cookie(webauth.SESSION_COOKIE, session, webauth.SESSION_SECONDS))
+            self.session = session
+            return True
+
+        def read_form(self):
+            try: length = int(self.headers.get('Content-Length', ''))
+            except ValueError: length = -1
+            if not 0 <= length <= 4096:
+                self.close_connection = True
+                self.reply(413 if length > 4096 else 400, b'Bad request', 'text/plain'); return None
+            return dict(urllib.parse.parse_qsl(self.rfile.read(length).decode('utf-8', 'replace'), keep_blank_values=True))
+
+        def same_origin(self):
+            origin = self.headers.get('Origin')
+            return origin is None or urllib.parse.urlsplit(origin).netloc == self.headers.get('Host', '')
+
+        def do_POST(self):
+            self.extra = []
+            path = urllib.parse.urlsplit(self.path).path
+            if not auth.enabled or path not in ('/login', '/logout'):
+                self.close_connection = True
+                return self.reply(404, b'Not found', 'text/plain')
+            if not self.same_origin() or (self.trusted_proxy() and self.headers.get('X-Forwarded-Proto', 'https') != 'https'):
+                self.close_connection = True
+                return self.reply(403, b'Forbidden', 'text/plain')
+            form = self.read_form()
+            if form is None: return
+            if path == '/logout':
+                if not self.authenticate() or not hmac.compare_digest(form.get('csrf', ''), auth.csrf_for(self.session)):
+                    return self.reply(403, b'Forbidden', 'text/plain')
+                auth.end_session(self.session)
+                self.extra.append(self.cookie(webauth.SESSION_COOKIE, '', 0))
+                return self.redirect('/login')
+            expected = self.cookies().get(webauth.CSRF_COOKIE, '')
+            if not expected or not hmac.compare_digest(form.get('csrf', ''), expected):
+                return self.reply(403, b'Forbidden', 'text/plain')
+            verdict, wait = auth.attempt(self.client_id(), form.get('password', ''))
+            if verdict == 'locked':
+                return self.login_page(429, 'Too many attempts. Try again later.', wait)
+            if verdict == 'bad':
+                return self.login_page(401, 'That password is not right.')
+            self.extra.append(self.cookie(webauth.SESSION_COOKIE, auth.new_session(), webauth.SESSION_SECONDS))
+            self.extra.append(self.cookie(webauth.CSRF_COOKIE, '', 0))
+            self.redirect(f'/{token}/')
 
         def reply(self, status, body, kind, *, compress=False):
             encoding = None
@@ -326,11 +434,22 @@ def start(config, host='0.0.0.0', port=PORT):
             if compress: self.send_header('Vary', 'Accept-Encoding')
             if encoding: self.send_header('Content-Encoding', encoding)
             self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Length', str(len(body)))
+            self.send_header('X-Content-Type-Options', 'nosniff'); self.send_header('Referrer-Policy', 'no-referrer')
+            if auth.enabled: self.send_header('X-Frame-Options', 'DENY')
+            for header in self.extra:
+                name, _, value = header.partition(': ') if header.startswith('Retry-After') else ('Set-Cookie', '', header)
+                self.send_header(name, value)
             self.end_headers(); self.wfile.write(body)
 
         def do_GET(self):
+            self.extra = []
             parts = urllib.parse.urlsplit(self.path)
             prefix = f'/{token}/'
+            if auth.enabled:
+                signed_in = self.authenticate()
+                if parts.path in ('/', '/login'):
+                    return self.redirect(prefix) if signed_in else self.login_page()
+                if not signed_in: return self.redirect('/login')
             if parts.path == f'/{token}':
                 location = prefix + ('?' + parts.query if parts.query else '')
                 self.send_response(308)
@@ -343,7 +462,11 @@ def start(config, host='0.0.0.0', port=PORT):
                 return self.reply(404, b'Not found', 'text/plain')
             path, query = parts.path[len(prefix):], dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
             try:
-                if path in ('', 'index.html'): return self.reply(200, PAGE.encode(), 'text/html; charset=utf-8', compress=True)
+                if path in ('', 'index.html'):
+                    page = PAGE
+                    if auth.enabled:
+                        page = page.replace('</body>', LOGOUT.replace('__CSRF__', auth.csrf_for(self.session)) + '</body>')
+                    return self.reply(200, page.encode(), 'text/html; charset=utf-8', compress=True)
                 if path == 'manifest.json': return self.reply(200, MANIFEST.encode(), 'application/manifest+json')
                 if path.startswith('p/'):
                     body, kind = web.proxy(path[2:].split('.')[0])
