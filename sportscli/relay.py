@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.error
 import zlib
 
-from . import merge
+from . import merge, providers
 from .live_rewind import RewindBuffer
 
 UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'
@@ -34,8 +34,9 @@ class _Server(http.server.ThreadingHTTPServer):
 
 class _Pool:
     """Keep-alive HTTP connections, so each segment skips a fresh TCP and TLS handshake."""
-    def __init__(self, per_host=4):
+    def __init__(self, per_host=4, *, public_only=False):
         self.idle = {}; self.lock = threading.Lock(); self.per_host = per_host
+        self.public_only = public_only
         self.context = None
 
     def _context(self):
@@ -60,6 +61,8 @@ class _Pool:
         for _ in range(6):
             parts = urllib.parse.urlsplit(url)
             if parts.scheme not in ('http', 'https') or not parts.hostname: raise ValueError('unsupported URL')
+            if self.public_only and not providers.public_url(url, any_port=True, require_dns=True):
+                raise ValueError('non-public URL rejected')
             key = (parts.scheme, parts.hostname, parts.port)
             target = (parts.path or '/') + ('?' + parts.query if parts.query else '')
             fresh = False
@@ -102,7 +105,7 @@ class _Pool:
         for connection in connections: connection.close()
 
 
-_POOL = _Pool()
+_POOL = _Pool(public_only=True)
 
 
 def _request(url, headers, timeout, limit):

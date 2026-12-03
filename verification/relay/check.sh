@@ -8,7 +8,8 @@ if [ ! -f "$JAR" ]; then
   mkdir -p "$(dirname "$JAR")"
   curl -sL --max-time 120 -o "$JAR" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar || exit 1
 fi
-[ "$(shasum -a 256 "$JAR" | cut -d' ' -f1)" = "$SUM" ] || { echo "tla2tools.jar checksum mismatch: $JAR"; exit 1; }
+got_sum=$(if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$JAR"; else sha256sum "$JAR"; fi | cut -d' ' -f1)
+[ "$got_sum" = "$SUM" ] || { echo "tla2tools.jar checksum mismatch: $JAR"; exit 1; }
 status=0
 # model:config:expected   "holds" or the first rule TLC reports broken
 for case in RelayFailover:pts:holds RelayFailover:names:holds RelayFailover:pdt:holds RelayFailover:edge:NoRepeat \

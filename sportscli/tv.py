@@ -108,7 +108,7 @@ def iptv_channels(text, provider='iptv-org', only=None, groups=frozenset()):
             group = re.search(r'group-title="([^"]*)"', info)
             wanted = ((not only or re.fullmatch(only, key(re.sub(r'\s*\(\d{3,4}p\)', '', title))))
                       and (not groups or bool(group) and group.group(1) in groups))
-            if title and wanted and not dead and not ADULT.search(title) and providers.public_url(line, any_port=True):
+            if title and wanted and not dead and not ADULT.search(title) and providers.public_url(line, any_port=True, resolve=False):
                 headers = []
                 if options.get('http-referrer'): headers.append(('Referer', options['http-referrer']))
                 if options.get('http-user-agent'): headers.append(('User-Agent', options['http-user-agent']))

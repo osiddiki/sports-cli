@@ -351,7 +351,7 @@ CHECK_WORDS = {'checking': 'Checking…', 'testing': 'Checking…', 'Opening': '
 
 def listed_height(feed):
     """The resolution a source's own label claims (`Source 1 | 1080p`), or 0."""
-    found = re.search(r'(?:^|\|)\s*(\d{3,4})p\s*(?:\||$)', feed.label, re.I)
+    found = re.search(r'(?:^|\|)\s*(\d{3,4})p\s*(?:\||$)', getattr(feed, 'label', '') or '', re.I)
     return int(found.group(1)) if found else 0
 
 

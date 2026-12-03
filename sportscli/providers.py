@@ -6,6 +6,7 @@ import html
 import ipaddress
 import json
 import re
+import socket
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
@@ -20,31 +21,60 @@ ROXIE_PAGES = {'nba':'nba', 'nhl':'nhl', 'mlb':'mlb', 'nfl':'nfl', 'ncaaf':'nfl'
                'laliga':'soccer', 'bundesliga':'soccer', 'seriea':'soccer', 'ligue1':'soccer', 'ligamx':'soccer', 'ucl':'soccer'}
 
 
-def public_url(url, any_port=False):
+_NAT64 = (ipaddress.IPv6Network('64:ff9b::/96'), ipaddress.IPv6Network('64:ff9b:1::/48'))
+
+
+def is_public_ip(address):
+    """True only for globally routable unicast IP addresses."""
+    if not address or '%' in str(address):
+        return False
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif any(ip in network for network in _NAT64):
+            return False
+    return (ip.is_global and not ip.is_private and not ip.is_loopback
+            and not ip.is_link_local and not ip.is_multicast
+            and not ip.is_reserved and not ip.is_unspecified)
+
+
+def public_url(url, any_port=False, *, resolve=True, require_dns=False):
     """A public http(s) URL. Pages must use the standard ports; media streams on a public
     host may use any port (free playlists often serve on 8080 and the like)."""
     try:
         u = urllib.parse.urlsplit(url)
         if u.scheme not in ('http','https') or not u.hostname or u.username or u.password: return False
         name = u.hostname.lower().rstrip('.')
-        if name in ('localhost','metadata.google.internal') or name.endswith(('.localhost','.local','.internal')): return False
+        if '%' in name or name in ('localhost','metadata.google.internal') or name.endswith(('.localhost','.local','.internal')): return False
         if not any_port and u.port is not None and u.port not in (80, 443): return False
         try:
-            if not ipaddress.ip_address(name).is_global: return False
+            ipaddress.ip_address(name)
         except ValueError:
             if '.' not in name: return False
-        return True
+            if not resolve: return True
+            port = u.port or (443 if u.scheme == 'https' else 80)
+            try:
+                infos = socket.getaddrinfo(name, port, type=socket.SOCK_STREAM)
+            except OSError:
+                return not require_dns
+            addresses = [info[4][0] for info in infos if info[4]]
+            return bool(addresses) and all(is_public_ip(addr) for addr in addresses)
+        return is_public_ip(name)
     except ValueError: return False
 
 
 class PublicRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not public_url(newurl): raise ValueError('private redirect rejected')
+        if not public_url(newurl, require_dns=True): raise ValueError('private redirect rejected')
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def fetch_html(url, referer=None, limit=1_500_000, timeout=15):
-    if not public_url(url): raise ValueError('invalid public URL')
+    if not public_url(url, require_dns=True): raise ValueError('invalid public URL')
     headers = {'User-Agent':UA, 'Accept':'text/html,application/xhtml+xml,*/*'}
     if referer: headers['Referer'] = referer
     opener = urllib.request.build_opener(PublicRedirect())
@@ -56,7 +86,7 @@ def fetch_html(url, referer=None, limit=1_500_000, timeout=15):
 
 def fetch_json(url, referer=None, limit=2_000_000, timeout=15):
     """A public JSON document. Some providers gzip it even though no Accept-Encoding was sent."""
-    if not public_url(url): raise ValueError('invalid public URL')
+    if not public_url(url, require_dns=True): raise ValueError('invalid public URL')
     headers = {'User-Agent': UA, 'Accept': 'application/json,*/*'}
     if referer: headers['Referer'] = referer
     opener = urllib.request.build_opener(PublicRedirect())

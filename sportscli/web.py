@@ -23,7 +23,7 @@ import urllib.error
 import urllib.parse
 from collections import OrderedDict
 
-from . import app, relay, remote, tv
+from . import app, providers, relay, remote, tv
 
 PORT = 8765
 MIN_VISIBLE = 5
@@ -163,7 +163,7 @@ class Web:
         note = self.player.stream_notes.pop(url, '').strip()
         # The terminal front end starts mpv itself; give it the same cache, retry and stall options as the app.
         options = app.mpv_command('', cache=self.player.cache)[1:-2]
-        return {'url': self.register(url, headers, '.m3u8'), 'note': note, 'mpv': options}
+        return {'url': self.register(url, headers, '.m3u8', allow_local=True), 'note': note, 'mpv': options}
 
     def backups(self, found, index):
         """Up to two other working sources for the same broadcast side, never mixing home and away."""
@@ -173,12 +173,19 @@ class Web:
         options.sort(key=lambda i: app.backup_rank(found.feeds[i], feed, *found.checks.get(i, (None, None, None))))
         return options[:2]
 
-    def register(self, url, headers, suffix):
+    def _local_relay(self, url):
+        local = getattr(getattr(self, 'player', None), 'relay', None)
+        return local if local is not None and url.startswith(local.base + '/') else None
+
+    def register(self, url, headers, suffix, *, allow_local=False):
+        if not (allow_local and self._local_relay(url)):
+            if not providers.public_url(url, any_port=True, require_dns=True):
+                raise ValueError('non-public proxy target rejected')
         key = hashlib.sha256(json.dumps([url, headers], sort_keys=True).encode()).hexdigest()[:32]
         with self.lock:
             self.proxied[key] = (url, dict(headers))
             self.proxied.move_to_end(key)
-            if len(self.proxied) > PROXY_LIMIT:
+            while len(self.proxied) > PROXY_LIMIT:
                 self.proxied.popitem(last=False)
         return f'/{self.token}/p/{key}{suffix}'
 
@@ -188,18 +195,24 @@ class Web:
             if not target: raise KeyError('stream expired; choose the source again')
             self.proxied.move_to_end(key)
         url, headers = target
+        local = self._local_relay(url)
+        if local is not None:
+            data, kind = local.get(url[len(local.base):])
+            if data.lstrip()[:7] == b'#EXTM3U':
+                return self.rewrite(data.decode('utf8', 'replace'), url, headers, allow_local=True), 'application/vnd.apple.mpegurl'
+            return data, kind
         data = relay._download(url, headers=headers, timeout=20)
         if data.lstrip()[:7] == b'#EXTM3U':
             return self.rewrite(data.decode('utf8', 'replace'), url, headers), 'application/vnd.apple.mpegurl'
         try: return relay.unwrap_segment(data), 'video/mp2t'
         except ValueError: return data, 'application/octet-stream'
 
-    def rewrite(self, text, base, headers):
+    def rewrite(self, text, base, headers, *, allow_local=False):
         def link(uri, line):
             target = urllib.parse.urljoin(base, uri.strip())
             playlist = '.m3u8' in urllib.parse.urlsplit(target).path or line.startswith('#EXT-X-STREAM-INF') \
                 or line.startswith('#EXT-X-I-FRAME') or line.startswith('#EXT-X-MEDIA')
-            return self.register(target, headers, '.m3u8' if playlist else '.ts')
+            return self.register(target, headers, '.m3u8' if playlist else '.ts', allow_local=allow_local)
         out, previous = [], ''
         for line in text.splitlines():
             if line.startswith('#'):
@@ -248,9 +261,9 @@ def start(config, host='0.0.0.0', port=PORT):
             encoding = None
             if compress and len(body) >= 1024:
                 for value in self.headers.get('Accept-Encoding', '').lower().split(','):
-                    name, _, quality = value.strip().partition(';')
-                    if name.strip() == 'gzip':
-                        quality = quality.strip().removeprefix('q=')
+                    entries = [part.strip() for part in value.split(';')]
+                    if entries and entries[0] == 'gzip':
+                        quality = next((part[2:].strip() for part in entries[1:] if part.startswith('q=')), '')
                         try: accepts_gzip = not quality or float(quality) > 0
                         except ValueError: accepts_gzip = False
                         if accepts_gzip:
@@ -266,7 +279,15 @@ def start(config, host='0.0.0.0', port=PORT):
         def do_GET(self):
             parts = urllib.parse.urlsplit(self.path)
             prefix = f'/{token}/'
-            if not parts.path.startswith(prefix) and parts.path != f'/{token}':
+            if parts.path == f'/{token}':
+                location = prefix + ('?' + parts.query if parts.query else '')
+                self.send_response(308)
+                self.send_header('Location', location)
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            if not parts.path.startswith(prefix):
                 return self.reply(404, b'Not found', 'text/plain')
             path, query = parts.path[len(prefix):], dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
             try:
@@ -386,8 +407,14 @@ function frame(title, back, tab) {
   document.getElementById('tab-sports').classList.toggle('on', tab === 'sports');
   document.getElementById('tab-tv').classList.toggle('on', tab === 'tv');
 }
+function cancelRetry(session) {
+  if (!session) return;
+  clearTimeout(session.retryTimer);
+  session.retryTimer = null;
+  session.probing = false;
+}
 function stop() {
-  clearTimeout(playback?.retryTimer);
+  cancelRetry(playback);
   playback = null;
   clearHls();
   video.pause(); video.removeAttribute('src'); video.load(); video.style.display = 'none';
@@ -405,11 +432,10 @@ function requestPlayback(session) {
 }
 
 function retryPlayback(session, restart) {
-  if (playback !== session || (session.started && video.paused && !video.error)) return;
+  // Retry even when a fatal stream failure leaves video.paused true; only an explicit user pause suppresses retries.
+  if (playback !== session || session.userPaused) return;
   if (session.probing) {
-    clearTimeout(session.retryTimer);
-    session.retryTimer = null;
-    session.probing = false;
+    cancelRetry(session);
     restart = true;
   }
   if (session.retryTimer) return;
@@ -419,7 +445,7 @@ function retryPlayback(session, restart) {
   say('Stream interrupted. Reconnecting...');
   session.retryTimer = setTimeout(() => {
     session.retryTimer = null;
-    if (playback !== session || (session.started && video.paused && !video.error)) return;
+    if (playback !== session || session.userPaused) return;
     if (hls && !restart) {
       const position = video.currentTime;
       session.probing = true;
@@ -431,8 +457,13 @@ function retryPlayback(session, restart) {
       hls.startLoad();
       return;
     }
-    if (hls) { clearHls(); startHls(session); }
-    else video.load();
+    session.restarting = true;
+    try {
+      if (hls) { clearHls(); startHls(session); }
+      else video.load();
+    } finally {
+      session.restarting = false;
+    }
     requestPlayback(session);
   }, delay);
 }
@@ -508,7 +539,7 @@ async function sources(query, title, tab) {
 
 async function play(query, i, button) {
   stop(); say('Opening ' + button.querySelector('.t').textContent + '...');
-  const session = playback = {retries: 0};
+  const session = playback = {retries: 0, userPaused: false, restarting: false};
   try {
     const [data, Hls] = await Promise.all([api('api/play?' + query + '&i=' + i), browserHls()]);
     if (playback !== session) return;
@@ -529,9 +560,19 @@ video.addEventListener('error', () => {
   if (video.error.code === MediaError.MEDIA_ERR_NETWORK) retryPlayback(playback, true);
   else say('The player stopped. Try another source.');
 });
+video.addEventListener('pause', () => {
+  // Distinguish an explicit user pause from pauses caused by stop(), restart/reload, end-of-stream, or a media error.
+  if (!playback || !playback.started || playback.restarting || video.ended || video.error) return;
+  playback.userPaused = true;
+  cancelRetry(playback);
+});
+video.addEventListener('play', () => {
+  if (playback) playback.userPaused = false;
+});
 video.addEventListener('playing', () => {
   if (!playback?.url) return;
   playback.started = true;
+  playback.userPaused = false;
   say('Playing' + (playback.note ? '. ' + playback.note : '.'));
 });
 video.addEventListener('timeupdate', () => {

@@ -1,11 +1,32 @@
 import gzip
 import http.client
+import json
+import re
+import shutil
+import socket
+import subprocess
 import threading
 import unittest
 from collections import OrderedDict
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from sportscli import app, web
+from sportscli import app, providers, relay, web
+
+
+def fake_dns(mapping):
+    """Return a socket.getaddrinfo replacement backed by host -> list[ip] fixtures."""
+    def lookup(host, port, *args, **kwargs):
+        ips = mapping.get(host.lower().rstrip('.'))
+        if ips is None:
+            raise socket.gaierror(-2, f'unknown fixture host: {host}')
+        out = []
+        for ip in ips:
+            family = socket.AF_INET6 if ':' in ip else socket.AF_INET
+            sockaddr = (ip, port or 0, 0, 0) if family == socket.AF_INET6 else (ip, port or 0)
+            out.append((family, socket.SOCK_STREAM, 6, '', sockaddr))
+        return out
+    return lookup
 
 
 def bare_web():
@@ -18,7 +39,10 @@ class RewriteTests(unittest.TestCase):
     def test_full_proxy_keeps_recently_requested_playlist(self):
         server = bare_web()
         playlist, kind = b'#EXTM3U\n#EXT-X-TARGETDURATION:2\n', 'application/vnd.apple.mpegurl'
-        with patch.object(web, 'PROXY_LIMIT', 2), patch.object(web.relay, '_download', return_value=playlist):
+        dns = fake_dns({'cdn.example': ['93.184.216.34']})
+        with patch.object(socket, 'getaddrinfo', side_effect=dns), \
+             patch.object(web, 'PROXY_LIMIT', 2), \
+             patch.object(web.relay, '_download', return_value=playlist):
             active = server.register('https://cdn.example/live.m3u8', {}, '.m3u8').split('/')[-1].split('.')[0]
             stale = server.register('https://cdn.example/old.ts', {}, '.ts').split('/')[-1].split('.')[0]
             self.assertEqual(server.proxy(active), (playlist, kind))
@@ -32,7 +56,9 @@ class RewriteTests(unittest.TestCase):
         headers = {'Referer': 'https://player.example/'}
         text = ('#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="key.bin"\n#EXTINF:6,\nseg1.ts\n'
                 '#EXT-X-STREAM-INF:BANDWIDTH=1\nlow/index.m3u8?token=1\n')
-        lines = server.rewrite(text, 'https://cdn.example/live/main.m3u8', headers).decode().splitlines()
+        dns = fake_dns({'cdn.example': ['93.184.216.34']})
+        with patch.object(socket, 'getaddrinfo', side_effect=dns):
+            lines = server.rewrite(text, 'https://cdn.example/live/main.m3u8', headers).decode().splitlines()
         links = [line for line in lines if line.startswith('/secret/p/')]
         self.assertTrue(links[0].endswith('.ts'))
         self.assertTrue(links[1].endswith('.m3u8'))
@@ -40,6 +66,140 @@ class RewriteTests(unittest.TestCase):
         targets = {url for url, saved in server.proxied.values() if saved == headers}
         self.assertEqual(targets, {'https://cdn.example/live/key.bin', 'https://cdn.example/live/seg1.ts',
                                    'https://cdn.example/live/low/index.m3u8?token=1'})
+
+    def test_rewrite_refuses_literal_loopback_and_private_uris(self):
+        bad_targets = [
+            'http://127.0.0.1/secret.ts',
+            'http://127.0.0.1:8080/secret.ts',
+            'http://10.0.0.5/internal.ts',
+            'http://192.168.1.1/router.ts',
+            'http://169.254.169.254/latest/meta-data',
+            'http://224.0.0.1/multicast.ts',
+            'http://[::1]/loopback.ts',
+            'http://[::ffff:127.0.0.1]/mapped.ts',
+            'http://[64:ff9b::127.0.0.1]/nat64.ts',
+            'http://[64:ff9b:1::1]/nat64-local.ts',
+            'http://localhost/local.ts',
+        ]
+        dns = fake_dns({'cdn.example': ['93.184.216.34']})
+        for uri in bad_targets:
+            with self.subTest(uri=uri):
+                server = bare_web()
+                playlist = f'#EXTM3U\n#EXTINF:6,\n{uri}\n'
+                with patch.object(socket, 'getaddrinfo', side_effect=dns), \
+                     patch.object(web.relay, '_download') as download:
+                    with self.assertRaises(ValueError):
+                        server.rewrite(playlist, 'https://cdn.example/live/main.m3u8', {})
+                download.assert_not_called()
+                self.assertEqual(dict(server.proxied), {})
+                # Also reject when embedded in a tag URI attribute.
+                key_playlist = f'#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="{uri}"\n#EXTINF:6,\nseg.ts\n'
+                with patch.object(socket, 'getaddrinfo', side_effect=dns), \
+                     patch.object(web.relay, '_download') as download:
+                    with self.assertRaises(ValueError):
+                        server.rewrite(key_playlist, 'https://cdn.example/live/main.m3u8', {})
+                download.assert_not_called()
+                self.assertNotIn(uri, {url for url, _ in server.proxied.values()})
+
+    def test_dns_resolution_blocks_non_public_targets_and_allows_public_ones(self):
+        non_public = {
+            'loopback.example': ['127.0.0.1'],
+            'private.example': ['10.0.0.1'],
+            'linklocal.example': ['169.254.169.254'],
+            'multicast.example': ['224.0.0.1'],
+            'nat64.example': ['64:ff9b::127.0.0.1'],
+            'nat64pub.example': ['64:ff9b::93.184.216.34'],
+            'v6loop.example': ['::1'],
+            'mapped.example': ['::ffff:192.168.1.1'],
+            'mixed.example': ['93.184.216.34', '10.0.0.1'],
+        }
+        dns = fake_dns({**non_public, 'public.example': ['93.184.216.34']})
+        with patch.object(socket, 'getaddrinfo', side_effect=dns):
+            self.assertTrue(providers.public_url('https://public.example/live.m3u8'))
+            for host in non_public:
+                with self.subTest(host=host):
+                    url = f'https://{host}/live.m3u8'
+                    self.assertFalse(providers.public_url(url))
+                    server = bare_web()
+                    with self.assertRaises(ValueError):
+                        server.register(url, {}, '.m3u8')
+                    self.assertEqual(dict(server.proxied), {})
+                    with patch.object(relay.http.client, 'HTTPSConnection') as https_conn, \
+                         patch.object(relay.http.client, 'HTTPConnection') as http_conn:
+                        with self.assertRaises(ValueError):
+                            relay._download(url, headers={})
+                    https_conn.assert_not_called()
+                    http_conn.assert_not_called()
+
+    def test_relay_download_allows_public_host_and_rejects_redirect_to_private_host(self):
+        dns = fake_dns({'public.example': ['93.184.216.34'], 'private.example': ['10.0.0.2']})
+        requested = []
+
+        class FakeHTTPS:
+            def __init__(self, host, port=None, timeout=None, context=None):
+                self.host = host
+            def request(self, method, target, headers=None):
+                requested.append((self.host, target))
+            def getresponse(self):
+                if requested[-1][1] == '/redir-ip':
+                    return SimpleNamespace(read=lambda limit: b'', will_close=True,
+                                           getheader=lambda name: 'http://127.0.0.1/secret' if name == 'Location' else None,
+                                           status=302, reason='Found', headers={})
+                if requested[-1][1] == '/redir-dns':
+                    return SimpleNamespace(read=lambda limit: b'', will_close=True,
+                                           getheader=lambda name: 'https://private.example/secret' if name == 'Location' else None,
+                                           status=302, reason='Found', headers={})
+                return SimpleNamespace(read=lambda limit: b'public-ok', will_close=True,
+                                       getheader=lambda name: None, status=200, reason='OK', headers={})
+            def close(self):
+                pass
+
+        pool = relay._Pool(public_only=True)
+        with patch.object(socket, 'getaddrinfo', side_effect=dns), \
+             patch.object(relay, '_POOL', pool), \
+             patch.object(relay.http.client, 'HTTPSConnection', FakeHTTPS), \
+             patch.object(relay.http.client, 'HTTPConnection') as http_conn:
+            self.assertEqual(relay._download('https://public.example/ok.ts', headers={}), b'public-ok')
+            with self.assertRaises(ValueError):
+                relay._download('https://public.example/redir-ip', headers={})
+            with self.assertRaises(ValueError):
+                relay._download('https://public.example/redir-dns', headers={})
+        http_conn.assert_not_called()
+        self.assertEqual(requested, [('public.example', '/ok.ts'), ('public.example', '/redir-ip'),
+                                     ('public.example', '/redir-dns')])
+
+    def test_proxy_serves_local_relay_directly_but_rejects_external_loopback(self):
+        server = bare_web()
+        local_calls = []
+
+        class FakeRelay:
+            base = 'http://127.0.0.1:43210'
+            def get(self, path):
+                local_calls.append(path)
+                if path == '/m/abc.m3u8':
+                    return b'#EXTM3U\n#EXTINF:2,\nhttp://127.0.0.1:43210/m/abc/0.ts\n', 'application/vnd.apple.mpegurl'
+                return b'\x47' + b'\x00' * 187, 'video/mp2t'
+
+        server.player = SimpleNamespace(relay=FakeRelay())
+        with patch.object(web.relay, '_download') as download:
+            link = server.register('http://127.0.0.1:43210/m/abc.m3u8', {}, '.m3u8', allow_local=True)
+            key = link.split('/')[-1].split('.')[0]
+            body, kind = server.proxy(key)
+        download.assert_not_called()
+        self.assertEqual(kind, 'application/vnd.apple.mpegurl')
+        self.assertEqual(local_calls, ['/m/abc.m3u8'])
+        seg_line = [line for line in body.decode().splitlines() if line.startswith('/secret/p/')][0]
+        seg_key = seg_line.split('/')[-1].split('.')[0]
+        with patch.object(web.relay, '_download') as download:
+            seg_body, seg_kind = server.proxy(seg_key)
+        download.assert_not_called()
+        self.assertEqual((seg_body[:1], seg_kind), (b'\x47', 'video/mp2t'))
+        # An external playlist must still not be allowed to register local relay URLs.
+        dns = fake_dns({'cdn.example': ['93.184.216.34']})
+        with patch.object(socket, 'getaddrinfo', side_effect=dns):
+            with self.assertRaises(ValueError):
+                server.rewrite('#EXTM3U\n#EXTINF:2,\nhttp://127.0.0.1:43210/m/abc/0.ts\n',
+                               'https://cdn.example/live/main.m3u8', {})
 
 
 class ListingTests(unittest.TestCase):
@@ -49,6 +209,18 @@ class ListingTests(unittest.TestCase):
         listing = web.Listing(feeds)
         listing.checks = {1: ('OK', 540, 3.0), 2: ('OK', 1080, 2.2), 3: ('OK', 2160, .9), 4: ('OK', 2160, 4.0)}
         self.assertEqual(bare_web().backups(listing, 0), [2, 1])
+
+    def test_terminal_backups_share_backup_rank(self):
+        player = app.App.__new__(app.App)
+        player.dual_stream, player.feed_context = True, 'live'
+        player.hidden_feeds, player.manual_status = set(), {}
+        feeds = [app.Feed('S', f'Source {i}', side=side, url=f'https://example.com/{i}', kind='direct')
+                 for i, side in enumerate(('home', 'home', 'home', 'home', 'away'))]
+        player.feeds = feeds
+        player.auto_checks = {id(feeds[i]): 'OK' for i in (1, 2, 3, 4)}
+        player.auto_heights = {id(feeds[1]): 540, id(feeds[2]): 1080, id(feeds[3]): 2160, id(feeds[4]): 2160}
+        player.auto_speeds = {id(feeds[1]): 3.0, id(feeds[2]): 2.2, id(feeds[3]): 0.9, id(feeds[4]): 4.0}
+        self.assertEqual(player.backup_candidates(feeds[0]), [feeds[2], feeds[1]])
 
     def test_working_sources_rank_by_smoothness_and_failed_ones_fill_up_to_five(self):
         feeds = [app.Feed('S', f'Source {i}', kind='sf') for i in range(7)]
@@ -65,13 +237,17 @@ class ListingTests(unittest.TestCase):
 
 
 class PhoneHTTPTests(unittest.TestCase):
+    def _serve(self, **patches):
+        server, state, _ = web.start({'web_token': 'fixture'}, '127.0.0.1', 0)
+        worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
+        worker.start()
+        return server, state
+
     def test_channel_directory_is_smaller_for_clients_that_accept_gzip(self):
         channels = [{'name': f'Fixture channel {i}', 'featured': False, 'count': 1} for i in range(200)]
         with patch.object(web, 'addresses', return_value=['127.0.0.1']), \
              patch.object(web.Web, 'channel_list', return_value=channels):
-            server, state, _ = web.start({'web_token': 'fixture'}, '127.0.0.1', 0)
-            worker = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
-            worker.start()
+            server, state = self._serve()
             try:
                 connection = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
                 try:
@@ -79,6 +255,7 @@ class PhoneHTTPTests(unittest.TestCase):
                     plain = connection.getresponse()
                     self.assertEqual(plain.status, 200)
                     self.assertIsNone(plain.getheader('Content-Encoding'))
+                    self.assertEqual(plain.getheader('Vary'), 'Accept-Encoding')
                     payload = plain.read()
                     connection.request('GET', '/fixture/api/channels', headers={'Accept-Encoding': 'gzip, br'})
                     compressed = connection.getresponse()
@@ -94,6 +271,221 @@ class PhoneHTTPTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 state.close()
+
+    def test_slashless_token_url_redirects_to_trailing_slash_and_routes_work(self):
+        with patch.object(web, 'addresses', return_value=['127.0.0.1']):
+            server, state = self._serve()
+            try:
+                connection = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=2)
+                try:
+                    connection.request('GET', '/fixture')
+                    redirect = connection.getresponse()
+                    redirect.read()
+                    self.assertIn(redirect.status, (301, 308))
+                    self.assertEqual(redirect.getheader('Location'), '/fixture/')
+
+                    connection.request('GET', '/fixture/', headers={'Accept-Encoding': 'gzip'})
+                    page = connection.getresponse()
+                    self.assertEqual(page.status, 200)
+                    self.assertEqual(page.getheader('Content-Encoding'), 'gzip')
+                    self.assertEqual(page.getheader('Vary'), 'Accept-Encoding')
+                    html_body = gzip.decompress(page.read()).decode('utf-8')
+                    self.assertIn('Sports CLI', html_body)
+
+                    connection.request('GET', '/fixture/api/leagues')
+                    leagues = connection.getresponse()
+                    self.assertEqual(leagues.status, 200)
+                    data = json.loads(leagues.read())
+                    self.assertTrue(any(item['id'] == 'nba' for item in data))
+
+                    connection.request('GET', '/wrong')
+                    missing = connection.getresponse()
+                    missing.read()
+                    self.assertEqual(missing.status, 404)
+                finally:
+                    connection.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                state.close()
+
+
+class PhonePlayerScriptTests(unittest.TestCase):
+    def test_retry_runs_when_paused_by_failure_but_stops_on_user_pause(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node not available')
+        match = re.search(r'<script>(.*)</script>', web.PAGE, re.S)
+        self.assertIsNotNone(match)
+        script_src = match.group(1)
+        harness = r'''
+const vm = require('vm');
+const assert = require('assert');
+const fs = require('fs');
+
+const pageScript = fs.readFileSync(0, 'utf8');
+
+function makeElement(id) {
+  const listeners = {};
+  const el = {
+    id,
+    style: {},
+    innerHTML: '',
+    textContent: '',
+    paused: false,
+    ended: false,
+    error: null,
+    currentTime: 10,
+    classList: { toggle() {} },
+    querySelector() { return null; },
+    addEventListener(name, fn) { (listeners[name] ||= []).push(fn); },
+    emit(name, ev = {}) { for (const fn of (listeners[name] || [])) fn(ev); },
+    play() { this.paused = false; return Promise.resolve(); },
+    pause() { this.paused = true; this.emit('pause'); },
+    load() { this.paused = true; this.emit('pause'); },
+    removeAttribute() {},
+    canPlayType() { return ''; },
+  };
+  return el;
+}
+
+const elements = {
+  view: makeElement('view'),
+  status: makeElement('status'),
+  video: makeElement('video'),
+  title: makeElement('title'),
+  back: makeElement('back'),
+  games: makeElement('games'),
+  'tab-sports': makeElement('tab-sports'),
+  'tab-tv': makeElement('tab-tv'),
+};
+const chips = makeElement('chips');
+elements.view.querySelector = sel => (sel === '.chips' ? chips : null);
+
+let nextTimer = 1;
+const timers = new Map();
+function setTimeoutFake(fn, ms) {
+  const id = nextTimer++;
+  timers.set(id, {fn, ms});
+  return id;
+}
+function clearTimeoutFake(id) { timers.delete(id); }
+function runNextTimer() {
+  const first = timers.entries().next();
+  if (first.done) return false;
+  const [id, entry] = first.value;
+  timers.delete(id);
+  entry.fn();
+  return true;
+}
+
+const hlsInstances = [];
+class FakeHls {
+  static isSupported() { return true; }
+  static Events = { ERROR: 'hlsError' };
+  static ErrorTypes = { NETWORK_ERROR: 'networkError', MEDIA_ERROR: 'mediaError' };
+  static ErrorDetails = { MANIFEST_LOAD_ERROR: 'manifestLoadError', MANIFEST_LOAD_TIMEOUT: 'manifestLoadTimeout' };
+  constructor() {
+    this.handlers = {};
+    this.startedLoads = 0;
+    this.destroyed = false;
+    hlsInstances.push(this);
+  }
+  on(ev, fn) { this.handlers[ev] = fn; }
+  loadSource(url) { this.url = url; }
+  attachMedia(video) { this.media = video; }
+  startLoad() { this.startedLoads++; }
+  destroy() {
+    this.destroyed = true;
+    // Simulate media element pausing during teardown.
+    elements.video.paused = true;
+    elements.video.emit('pause');
+  }
+  triggerFatal(type = FakeHls.ErrorTypes.MEDIA_ERROR, details = 'fatal') {
+    this.handlers[FakeHls.Events.ERROR](FakeHls.Events.ERROR, {fatal: true, type, details});
+  }
+}
+
+const sandbox = {
+  document: {
+    getElementById: id => elements[id],
+    createElement: () => ({ remove() {} }),
+    head: { append(s) { sandbox.window.Hls = FakeHls; s.onload(); } },
+  },
+  window: {},
+  navigator: { userAgent: 'Mozilla/5.0 Chrome/131.0' },
+  localStorage: { getItem() { return 'nba'; }, setItem() {} },
+  location: { hash: '' },
+  MediaError: { MEDIA_ERR_NETWORK: 2 },
+  fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve([]) }),
+  setTimeout: setTimeoutFake,
+  clearTimeout: clearTimeoutFake,
+  addEventListener() {},
+  scrollTo() {},
+  console,
+};
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(pageScript, sandbox);
+
+(async () => {
+  // 1. Fatal HLS error when media element is paused from stream failure (not user pause) must retry.
+  sandbox.fetch = () => Promise.resolve({ ok: true, json: () => Promise.resolve({url: '/secret/p/a.m3u8', note: ''}) });
+  const btn = { querySelector: () => ({ textContent: 'Stream 1' }) };
+  await sandbox.play('league=nba&game=1', 0, btn);
+  assert.strictEqual(hlsInstances.length, 1);
+  elements.video.emit('playing');
+  // Stream fails and leaves the video element paused with no MediaError.
+  elements.video.paused = true;
+  elements.video.error = null;
+  hlsInstances[0].triggerFatal(FakeHls.ErrorTypes.MEDIA_ERROR, 'bufferStalled');
+  assert.strictEqual(timers.size, 1, 'retry timer should be scheduled when paused due to stream failure');
+  assert.strictEqual(runNextTimer(), true);
+  assert.strictEqual(hlsInstances.length, 2, 'fatal media error should recreate Hls instance');
+  assert.strictEqual(hlsInstances[0].destroyed, true);
+
+  // Teardown pause during recreate must not mark the session as user-paused.
+  elements.video.paused = true;
+  hlsInstances[1].triggerFatal(FakeHls.ErrorTypes.MEDIA_ERROR, 'secondFailure');
+  assert.strictEqual(timers.size, 1, 'teardown pause must not block subsequent retry');
+
+  // 2. Explicit user pause cancels pending retry and suppresses further retries.
+  elements.video.paused = true;
+  elements.video.emit('pause');
+  assert.strictEqual(timers.size, 0, 'user pause must cancel pending retry timer');
+  hlsInstances[1].triggerFatal(FakeHls.ErrorTypes.MEDIA_ERROR, 'whileUserPaused');
+  assert.strictEqual(timers.size, 0, 'user pause must suppress new retries');
+
+  // 3. User resuming playback re-enables retries.
+  elements.video.paused = false;
+  elements.video.emit('play');
+  hlsInstances[1].triggerFatal(FakeHls.ErrorTypes.MEDIA_ERROR, 'afterResume');
+  assert.strictEqual(timers.size, 1, 'resuming playback must re-enable auto-retry');
+  sandbox.stop();
+
+  // 4. Stale play() promise completing after user started another source must be ignored.
+  let resolveFirst;
+  const firstPromise = new Promise(r => { resolveFirst = r; });
+  let calls = 0;
+  sandbox.fetch = () => {
+    calls++;
+    if (calls === 1) return firstPromise;
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({url: '/secret/p/second.m3u8', note: ''}) });
+  };
+  const countBefore = hlsInstances.length;
+  const p1 = sandbox.play('league=nba&game=1', 0, btn);
+  const p2 = sandbox.play('league=nba&game=1', 1, btn);
+  await p2;
+  resolveFirst({ ok: true, json: () => Promise.resolve({url: '/secret/p/first.m3u8', note: ''}) });
+  await p1;
+  assert.strictEqual(hlsInstances.length, countBefore + 1, 'stale play session must not create an Hls player');
+  assert.strictEqual(hlsInstances[hlsInstances.length - 1].url, '/secret/p/second.m3u8');
+  console.log('OK');
+})().catch(err => { console.error(err); process.exit(1); });
+'''
+        result = subprocess.run([node, '-e', harness], input=script_src, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, msg=f'stdout={result.stdout}\nstderr={result.stderr}')
+        self.assertEqual(result.stdout.strip(), 'OK')
 
 
 if __name__ == '__main__':
