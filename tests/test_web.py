@@ -1,5 +1,6 @@
 import gzip
 import http.client
+import http.server
 import json
 import re
 import shutil
@@ -200,6 +201,89 @@ class RewriteTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server.rewrite('#EXTM3U\n#EXTINF:2,\nhttp://127.0.0.1:43210/m/abc/0.ts\n',
                                'https://cdn.example/live/main.m3u8', {})
+
+
+
+    def test_phone_play_can_proxy_the_ppv_helper_but_not_other_loopback(self):
+        server = bare_web()
+        helper = app.RESOLVER + '/stream/live.m3u8'
+        other = 'http://127.0.0.1:8000/secret.ts'
+        with self.assertRaises(ValueError):
+            server.register(helper, {}, '.m3u8')
+        with self.assertRaises(ValueError):
+            server.register(other, {}, '.ts', allow_local=True)
+        with self.assertRaises(ValueError):
+            server.register('http://127.0.0.1:38766/stream/live.m3u8', {}, '.m3u8', allow_local=True)
+        link = server.register(helper, {}, '.m3u8', allow_local=True)
+        key = link.split('/')[-1].split('.')[0]
+        playlist = b'#EXTM3U\n#EXTINF:2,\n' + (app.RESOLVER + '/stream/seg.ts\n').encode()
+
+        def fake_fetch(url, headers, timeout=20, limit=None):
+            if url.endswith('live.m3u8'):
+                return playlist
+            if url.endswith('seg.ts'):
+                return b'\x47' + b'\x00' * 187
+            raise AssertionError(url)
+
+        with patch.object(server, '_fetch_ppv', side_effect=fake_fetch), \
+             patch.object(web.relay, '_download') as download:
+            body, kind = server.proxy(key)
+        download.assert_not_called()
+        self.assertEqual(kind, 'application/vnd.apple.mpegurl')
+        seg_line = [line for line in body.decode().splitlines() if line.startswith('/secret/p/')][0]
+        seg_key = seg_line.split('/')[-1].split('.')[0]
+        with patch.object(server, '_fetch_ppv', side_effect=fake_fetch), \
+             patch.object(web.relay, '_download') as download:
+            seg_body, seg_kind = server.proxy(seg_key)
+        download.assert_not_called()
+        self.assertEqual((seg_body[:1], seg_kind), (b'\x47', 'video/mp2t'))
+        dns = fake_dns({'cdn.example': ['93.184.216.34']})
+        with patch.object(socket, 'getaddrinfo', side_effect=dns):
+            # A public playlist still cannot opt into the helper, and a helper playlist
+            # may include a public segment but not an unrelated loopback address.
+            with self.assertRaises(ValueError):
+                server.rewrite('#EXTM3U\n#EXTINF:2,\n' + helper + '\n',
+                               'https://cdn.example/live/main.m3u8', {})
+            rewritten = server.rewrite('#EXTM3U\n#EXTINF:2,\nhttps://cdn.example/seg.ts\n',
+                                       helper, {}, allow_local=True)
+            self.assertTrue(any(line.startswith('/secret/p/') and line.endswith('.ts')
+                                for line in rewritten.decode().splitlines()))
+            with self.assertRaises(ValueError):
+                server.rewrite('#EXTM3U\n#EXTINF:2,\n' + other + '\n',
+                               helper, {}, allow_local=True)
+
+
+    def test_ppv_helper_redirects_to_unrelated_loopback_are_rejected(self):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_GET(self):
+                if self.path == "/ok.m3u8":
+                    body = b"#EXTM3U\n#EXT-X-ENDLIST\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:8000/secret.ts")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+        helper = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = helper.server_address[1]
+        worker = threading.Thread(target=helper.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        worker.start()
+        try:
+            with patch.object(app, "RESOLVER", f"http://127.0.0.1:{port}"):
+                server = bare_web()
+                ok = server._fetch_ppv(f"http://127.0.0.1:{port}/ok.m3u8", {})
+                self.assertTrue(ok.lstrip().startswith(b"#EXTM3U"))
+                with self.assertRaises(ValueError):
+                    server._fetch_ppv(f"http://127.0.0.1:{port}/bounce", {})
+        finally:
+            helper.shutdown()
+            helper.server_close()
 
 
 class ListingTests(unittest.TestCase):

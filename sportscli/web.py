@@ -10,6 +10,7 @@ import concurrent.futures
 import datetime as dt
 import gzip
 import hashlib
+import http.client
 import http.server
 import json
 import re
@@ -177,8 +178,53 @@ class Web:
         local = getattr(getattr(self, 'player', None), 'relay', None)
         return local if local is not None and url.startswith(local.base + '/') else None
 
+    def _ppv_resolver(self, url):
+        """The app's PPV helper, only on its configured loopback port."""
+        try:
+            base = urllib.parse.urlsplit(app.RESOLVER)
+            parsed = urllib.parse.urlsplit(url)
+        except ValueError:
+            return False
+        if parsed.scheme != (base.scheme or 'http') or parsed.username or parsed.password:
+            return False
+        if parsed.hostname not in ('127.0.0.1', 'localhost'):
+            return False
+        return (parsed.port or 80) == (base.port or 38765)
+
+    def _local_target(self, url, *, allow_local=False):
+        return allow_local and (self._local_relay(url) is not None or self._ppv_resolver(url))
+
+    def _fetch_ppv(self, url, headers, timeout=20, limit=relay.MAX_SEGMENT):
+        """Fetch the allowlisted helper, connecting only to 127.0.0.1. Public redirects use the public client."""
+        current = url
+        for _ in range(6):
+            if self._ppv_resolver(current):
+                parts = urllib.parse.urlsplit(current)
+                target = (parts.path or '/') + ('?' + parts.query if parts.query else '')
+                request_headers = {'User-Agent': relay.UA, 'Accept': '*/*', 'Host': parts.netloc, **(headers or {})}
+                connection = http.client.HTTPConnection('127.0.0.1', parts.port or 38765, timeout=timeout)
+                try:
+                    connection.request('GET', target, headers=request_headers)
+                    response = connection.getresponse()
+                    data = response.read(limit + 1)
+                    status, location = response.status, response.getheader('Location')
+                finally:
+                    connection.close()
+                if len(data) > limit:
+                    raise ValueError('response too large')
+                if status in (301, 302, 303, 307, 308) and location:
+                    current = urllib.parse.urljoin(current, location)
+                    continue
+                if status >= 400:
+                    raise ValueError(f'helper returned HTTP {status}')
+                return data
+            if providers.public_url(current, any_port=True, require_dns=True):
+                return relay._download(current, headers=headers, timeout=timeout, limit=limit)
+            raise ValueError('non-public proxy target rejected')
+        raise ValueError('too many redirects')
+
     def register(self, url, headers, suffix, *, allow_local=False):
-        if not (allow_local and self._local_relay(url)):
+        if not self._local_target(url, allow_local=allow_local):
             if not providers.public_url(url, any_port=True, require_dns=True):
                 raise ValueError('non-public proxy target rejected')
         key = hashlib.sha256(json.dumps([url, headers], sort_keys=True).encode()).hexdigest()[:32]
@@ -201,6 +247,12 @@ class Web:
             if data.lstrip()[:7] == b'#EXTM3U':
                 return self.rewrite(data.decode('utf8', 'replace'), url, headers, allow_local=True), 'application/vnd.apple.mpegurl'
             return data, kind
+        if self._ppv_resolver(url):
+            data = self._fetch_ppv(url, headers)
+            if data.lstrip()[:7] == b'#EXTM3U':
+                return self.rewrite(data.decode('utf8', 'replace'), url, headers, allow_local=True), 'application/vnd.apple.mpegurl'
+            try: return relay.unwrap_segment(data), 'video/mp2t'
+            except ValueError: return data, 'application/octet-stream'
         data = relay._download(url, headers=headers, timeout=20)
         if data.lstrip()[:7] == b'#EXTM3U':
             return self.rewrite(data.decode('utf8', 'replace'), url, headers), 'application/vnd.apple.mpegurl'
