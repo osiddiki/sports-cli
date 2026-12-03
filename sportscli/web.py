@@ -333,6 +333,10 @@ def start(config, host='0.0.0.0', port=PORT):
         def setup(self):
             super().setup(); self.extra = []
 
+        def secure_transport(self):
+            """Password mode only talks to a local tunnel that says the browser used https."""
+            return loopback_only and self.trusted_proxy() and self.headers.get('X-Forwarded-Proto') == 'https'
+
         def trusted_proxy(self):
             return webauth.is_loopback(self.client_address[0])
 
@@ -399,12 +403,15 @@ def start(config, host='0.0.0.0', port=PORT):
         def do_POST(self):
             self.extra = []
             path = urllib.parse.urlsplit(self.path).path
-            if not auth.enabled or path not in ('/login', '/logout'):
+            if not auth.enabled:
                 self.close_connection = True
                 return self.reply(404, b'Not found', 'text/plain')
-            if not loopback_only or not self.same_origin() or self.headers.get('X-Forwarded-Proto') != 'https':
+            if not auth.enabled or not self.secure_transport():
                 self.close_connection = True
-                return self.reply(403, b'Forbidden', 'text/plain')
+                return self.reply(400, b'Open this page through its https link.', 'text/plain')
+            if path not in ('/login', '/logout') or not self.same_origin():
+                self.close_connection = True
+                return self.reply(403 if path in ('/login', '/logout') else 404, b'Forbidden', 'text/plain')
             form = self.read_form()
             if form is None: return
             if path == '/logout':
@@ -454,7 +461,7 @@ def start(config, host='0.0.0.0', port=PORT):
             parts = urllib.parse.urlsplit(self.path)
             prefix = f'/{token}/'
             if auth.enabled:
-                if not loopback_only or self.headers.get('X-Forwarded-Proto') != 'https':
+                if not self.secure_transport():
                     self.close_connection = True
                     return self.reply(400, b'Open this page through its https link.', 'text/plain')
                 signed_in = self.authenticate()
@@ -502,6 +509,9 @@ def start(config, host='0.0.0.0', port=PORT):
     try: server = relay._Server((host, port), Handler)
     except OSError:
         web.close(); raise
+    if auth.enabled and not webauth.is_loopback(server.server_address[0]):
+        server.server_close(); web.close()
+        raise OSError('a password is set, but the page would listen beyond this computer: use --web-host 127.0.0.1')
     server.daemon_threads = True
     port = server.server_address[1]
     return server, web, [f'http://{address}:{port}/{token}/' for address in addresses()]

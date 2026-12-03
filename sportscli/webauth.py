@@ -162,7 +162,8 @@ class Auth:
 
     @staticmethod
     def _time(value):
-        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        try: return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        except OverflowError: return False
 
     def _load(self):
         if not self.enabled: return
@@ -179,7 +180,7 @@ class Auth:
             locked_until = data.get('locked_until', 0)
             if not time_ok(locked_until): return
             self.sessions, self.failures, self.recent, self.locked_until = sessions, failures, recent, float(locked_until)
-        except (OSError, ValueError, TypeError, AttributeError):
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError):
             self.sessions, self.failures, self.recent, self.locked_until = {}, {}, [], 0.0
 
     def _save(self):

@@ -121,7 +121,7 @@ class AuthTests(unittest.TestCase):
 
     def test_bad_numbers_in_the_state_file_are_discarded(self):
         path = pathlib.Path(self.directory.name) / webauth.STATE_FILE
-        for state in ({'locked_until': 1e999}, {'failures': {'a': [1.5, 0, 0]}}, {'failures': {'a': [True, 0, 0]}}):
+        for state in ({'locked_until': 1e999}, {'locked_until': 10 ** 400}, {'failures': {'a': [1.5, 0, 0]}}, {'failures': {'a': [True, 0, 0]}}):
             path.write_text(json.dumps({'generation': self.auth.generation, **state}).replace('Infinity', '1e999'))
             again = webauth.Auth(self.directory.name, self.clock)
             self.assertEqual(again.attempt('a', PASSWORD)[0], 'ok')
@@ -230,14 +230,14 @@ class ServerTests(unittest.TestCase):
 
     def test_cross_origin_and_plain_http_posts_are_refused(self):
         self.assertEqual(self.post_login(PASSWORD, headers={'Origin': 'https://evil.example'})[0].status, 403)
-        self.assertEqual(self.post_login(PASSWORD, headers={'X-Forwarded-Proto': 'http'})[0].status, 403)
-        self.assertEqual(self.post_login(PASSWORD, headers={'X-Forwarded-Proto': None})[0].status, 403)
+        self.assertEqual(self.post_login(PASSWORD, headers={'X-Forwarded-Proto': 'http'})[0].status, 400)
+        self.assertEqual(self.post_login(PASSWORD, headers={'X-Forwarded-Proto': None})[0].status, 400)
         self.assertEqual(self.post_login(PASSWORD, headers={'Origin': None})[0].status, 403)
         self.assertEqual(self.post_login(PASSWORD, headers={'Origin': f'http://127.0.0.1:{self.port}'})[0].status, 403)
         self.assertEqual(self.post_login(PASSWORD, headers={'Origin': f'https://127.0.0.1:{self.port}'})[0].status, 303)
         csrf = self.login_form()
         body = urllib.parse.urlencode({'password': PASSWORD, 'csrf': csrf})
-        self.assertEqual(self.request('POST', '/login', body, {'Cookie': f'{webauth.CSRF_COOKIE}={csrf}', 'X-Forwarded-Proto': None})[0].status, 403)
+        self.assertEqual(self.request('POST', '/login', body, {'Cookie': f'{webauth.CSRF_COOKIE}={csrf}', 'X-Forwarded-Proto': None})[0].status, 400)
 
     def test_logout_needs_the_session_bound_token(self):
         cookie = self.sign_in(); session = cookie.split('=', 1)[1]
