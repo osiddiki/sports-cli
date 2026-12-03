@@ -9,9 +9,8 @@ from __future__ import annotations
 import concurrent.futures
 import datetime as dt
 import gzip
-import hmac
-import ipaddress
 import html
+import ipaddress
 import http.cookies
 import hashlib
 import http.client
@@ -377,16 +376,23 @@ def start(config, host='0.0.0.0', port=PORT):
             return True
 
         def read_form(self):
-            try: length = int(self.headers.get('Content-Length', ''))
-            except ValueError: length = -1
-            if not 0 <= length <= 4096:
+            text = self.headers.get('Content-Length', '')
+            length = int(text) if text.isascii() and text.isdigit() and len(text) < 8 else -1
+            if not 0 <= length <= 4096 or 'Transfer-Encoding' in self.headers:
                 self.close_connection = True
                 self.reply(413 if length > 4096 else 400, b'Bad request', 'text/plain'); return None
-            return dict(urllib.parse.parse_qsl(self.rfile.read(length).decode('utf-8', 'replace'), keep_blank_values=True))
+            self.connection.settimeout(10)
+            try: body = self.rfile.read(length)
+            except OSError: body = b''
+            finally: self.connection.settimeout(None)
+            if len(body) != length:
+                self.close_connection = True
+                self.reply(400, b'Bad request', 'text/plain'); return None
+            return dict(urllib.parse.parse_qsl(body.decode('utf-8', 'replace'), keep_blank_values=True))
 
         def same_origin(self):
             origin = self.headers.get('Origin')
-            return origin is None or urllib.parse.urlsplit(origin).netloc == self.headers.get('Host', '')
+            return origin is None or origin == 'https://' + self.headers.get('Host', '')
 
         def do_POST(self):
             self.extra = []
@@ -394,19 +400,19 @@ def start(config, host='0.0.0.0', port=PORT):
             if not auth.enabled or path not in ('/login', '/logout'):
                 self.close_connection = True
                 return self.reply(404, b'Not found', 'text/plain')
-            if not self.same_origin() or (self.trusted_proxy() and self.headers.get('X-Forwarded-Proto', 'https') != 'https'):
+            if not self.same_origin() or (self.headers.get('X-Forwarded-Proto') != 'https'):
                 self.close_connection = True
                 return self.reply(403, b'Forbidden', 'text/plain')
             form = self.read_form()
             if form is None: return
             if path == '/logout':
-                if not self.authenticate() or not hmac.compare_digest(form.get('csrf', ''), auth.csrf_for(self.session)):
+                if not self.authenticate() or not webauth.same(form.get('csrf', ''), auth.csrf_for(self.session)):
                     return self.reply(403, b'Forbidden', 'text/plain')
                 auth.end_session(self.session)
                 self.extra.append(self.cookie(webauth.SESSION_COOKIE, '', 0))
                 return self.redirect('/login')
             expected = self.cookies().get(webauth.CSRF_COOKIE, '')
-            if not expected or not hmac.compare_digest(form.get('csrf', ''), expected):
+            if not expected or not webauth.same(form.get('csrf', ''), expected):
                 return self.reply(403, b'Forbidden', 'text/plain')
             verdict, wait = auth.attempt(self.client_id(), form.get('password', ''))
             if verdict == 'locked':
@@ -454,6 +460,7 @@ def start(config, host='0.0.0.0', port=PORT):
                 location = prefix + ('?' + parts.query if parts.query else '')
                 self.send_response(308)
                 self.send_header('Location', location)
+                for cookie in self.extra: self.send_header('Set-Cookie', cookie)
                 self.send_header('Cache-Control', 'no-store')
                 self.send_header('Content-Length', '0')
                 self.end_headers()
