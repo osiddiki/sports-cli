@@ -78,13 +78,11 @@ def _write_private(path, text):
 
 
 def set_password(directory, password):
-    """Store the hash of a new password and sign every session out."""
+    """Store the hash of a new password. Running servers notice the new generation and sign every session out."""
     if not isinstance(password, str) or not MIN_LENGTH <= len(password) <= MAX_LENGTH:
         raise ValueError(f'The password must be {MIN_LENGTH} to {MAX_LENGTH} characters.')
     directory = pathlib.Path(directory)
     _write_private(directory / PASSWORD_FILE, json.dumps({'hash': hash_password(password)}))
-    try: (directory / STATE_FILE).unlink()
-    except FileNotFoundError: pass
 
 
 def cli_set_password(directory):
@@ -137,12 +135,15 @@ class Auth:
         self.failures = {}                 # client -> [count, locked_until, last_failure]
         self.recent = []                   # timestamps of recent failures from anyone
         self.locked_until = 0.0
+        self.latched = False                # once a password has been seen, a vanished file means locked, not open
         self._sync()
         self._load()
 
     @property
     def enabled(self):
-        return (self.directory / PASSWORD_FILE).exists()
+        """Password mode is on: the file exists now, or did earlier in this run (fail closed)."""
+        self.latched = self.latched or (self.directory / PASSWORD_FILE).exists()
+        return self.latched
 
     def _stored_hash(self):
         try: return json.loads((self.directory / PASSWORD_FILE).read_text()).get('hash', '')

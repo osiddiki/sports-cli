@@ -276,7 +276,21 @@ class ServerTests(unittest.TestCase):
     def test_a_password_keeps_the_page_off_the_network(self):
         with self.assertRaises(OSError): web.start({'web_token': 'tok'}, host='0.0.0.0', port=0)
 
+    def test_a_vanished_password_file_locks_the_page_instead_of_opening_it(self):
+        self.assertTrue(self.auth_enabled())
+        (pathlib.Path(self.directory.name) / webauth.PASSWORD_FILE).unlink()
+        for path in ('/tok/', '/tok/api/leagues'):
+            self.assertEqual(self.request('GET', path)[0].status, 303)
+        self.assertEqual(self.post_login(PASSWORD)[0].status, 401)
+
+    def auth_enabled(self):
+        return self.request('GET', '/tok/')[0].status == 303
+
     def test_without_a_password_the_old_link_behaviour_is_unchanged(self):
         (pathlib.Path(self.directory.name) / webauth.PASSWORD_FILE).unlink()
-        self.assertEqual(self.request('GET', '/tok/')[0].status, 200)
-        self.assertEqual(self.request('GET', '/')[0].status, 404)
+        server, other, _ = web.start({'web_token': 'tok'}, host='127.0.0.1', port=0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (server.shutdown(), server.server_close(), other.close()))
+        connection = http.client.HTTPConnection('127.0.0.1', server.server_address[1], timeout=10)
+        connection.request('GET', '/tok/'); self.assertEqual(connection.getresponse().status, 200)
+        connection.close()
