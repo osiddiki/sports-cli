@@ -321,7 +321,8 @@ def start(config, host='0.0.0.0', port=PORT):
         app.save_config(config)
     web = Web(config, token)
     auth = webauth.Auth(app.CONFIG.parent)
-    if auth.enabled and not webauth.is_loopback(host):
+    loopback_only = webauth.is_loopback(host)
+    if auth.enabled and not loopback_only:
         web.close()
         raise OSError('a password is set, so the page must stay on this computer behind an HTTPS tunnel: use --web-host 127.0.0.1')
 
@@ -376,8 +377,9 @@ def start(config, host='0.0.0.0', port=PORT):
             return True
 
         def read_form(self):
-            text = self.headers.get('Content-Length', '')
-            length = int(text) if text.isascii() and text.isdigit() and len(text) < 8 else -1
+            lengths = self.headers.get_all('Content-Length') or ['']
+            text = lengths[0]
+            length = int(text) if len(lengths) == 1 and text.isascii() and text.isdigit() and len(text) < 8 else -1
             if not 0 <= length <= 4096 or 'Transfer-Encoding' in self.headers:
                 self.close_connection = True
                 self.reply(413 if length > 4096 else 400, b'Bad request', 'text/plain'); return None
@@ -391,8 +393,8 @@ def start(config, host='0.0.0.0', port=PORT):
             return dict(urllib.parse.parse_qsl(body.decode('utf-8', 'replace'), keep_blank_values=True))
 
         def same_origin(self):
-            origin = self.headers.get('Origin')
-            return origin is None or origin == 'https://' + self.headers.get('Host', '')
+            origins = self.headers.get_all('Origin') or []
+            return len(origins) == 1 and origins[0] == 'https://' + (self.headers.get('Host') or '!')
 
         def do_POST(self):
             self.extra = []
@@ -400,7 +402,7 @@ def start(config, host='0.0.0.0', port=PORT):
             if not auth.enabled or path not in ('/login', '/logout'):
                 self.close_connection = True
                 return self.reply(404, b'Not found', 'text/plain')
-            if not self.same_origin() or (self.headers.get('X-Forwarded-Proto') != 'https'):
+            if not loopback_only or not self.same_origin() or self.headers.get('X-Forwarded-Proto') != 'https':
                 self.close_connection = True
                 return self.reply(403, b'Forbidden', 'text/plain')
             form = self.read_form()
@@ -414,12 +416,12 @@ def start(config, host='0.0.0.0', port=PORT):
             expected = self.cookies().get(webauth.CSRF_COOKIE, '')
             if not expected or not webauth.same(form.get('csrf', ''), expected):
                 return self.reply(403, b'Forbidden', 'text/plain')
-            verdict, wait = auth.attempt(self.client_id(), form.get('password', ''))
+            verdict, detail = auth.attempt(self.client_id(), form.get('password', ''))
             if verdict == 'locked':
-                return self.login_page(429, 'Too many attempts. Try again later.', wait)
+                return self.login_page(429, 'Too many attempts. Try again later.', detail)
             if verdict == 'bad':
                 return self.login_page(401, 'That password is not right.')
-            self.extra.append(self.cookie(webauth.SESSION_COOKIE, auth.new_session(), webauth.SESSION_SECONDS))
+            self.extra.append(self.cookie(webauth.SESSION_COOKIE, detail, webauth.SESSION_SECONDS))
             self.extra.append(self.cookie(webauth.CSRF_COOKIE, '', 0))
             self.redirect(f'/{token}/')
 
@@ -452,6 +454,9 @@ def start(config, host='0.0.0.0', port=PORT):
             parts = urllib.parse.urlsplit(self.path)
             prefix = f'/{token}/'
             if auth.enabled:
+                if not loopback_only or self.headers.get('X-Forwarded-Proto') != 'https':
+                    self.close_connection = True
+                    return self.reply(400, b'Open this page through its https link.', 'text/plain')
                 signed_in = self.authenticate()
                 if parts.path in ('/', '/login'):
                     return self.redirect(prefix) if signed_in else self.login_page()

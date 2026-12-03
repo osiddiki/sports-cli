@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import pathlib
 import secrets
@@ -28,7 +29,7 @@ MAX_SESSIONS = 20
 CLIENT_FREE_FAILURES = 5       # a client may fail this often before its first lockout
 LOCK_STEPS = (60, 300, 900, 3600)
 GLOBAL_LIMIT, GLOBAL_WINDOW, GLOBAL_LOCK = 30, 3600, 900
-MAX_WAITING = 4                # sign-in checks queued behind the one running scrypt
+MAX_WAITING = 5                # one sign-in check running scrypt plus four queued behind it
 MAX_TRACKED_CLIENTS = 1000
 SESSION_COOKIE = '__Host-sports_session'
 CSRF_COOKIE = '__Host-sports_csrf'
@@ -63,8 +64,12 @@ def _write_private(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix='.tmp-')
     try:
-        os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, 'w') as handle: handle.write(text)
+        try:
+            if os.name != 'nt': os.fchmod(descriptor, 0o600)
+            handle = os.fdopen(descriptor, 'w')
+        except BaseException:
+            os.close(descriptor); raise
+        with handle: handle.write(text)
         os.replace(temporary, path)
     except BaseException:
         try: os.unlink(temporary)
@@ -155,18 +160,25 @@ class Auth:
             self.sessions, self.failures, self.recent, self.locked_until = {}, {}, [], 0.0
         self.generation = generation
 
+    @staticmethod
+    def _time(value):
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
     def _load(self):
         if not self.enabled: return
         try:
             data = json.loads((self.directory / STATE_FILE).read_text())
             if data.get('generation') != self.generation: return
-            now = self.clock(); number = (int, float)
-            self.sessions = {k: v for k, v in data.get('sessions', {}).items()
-                             if isinstance(v, list) and len(v) == 2 and all(isinstance(x, number) for x in v) and v[0] > now}
-            self.failures = {k: v for k, v in data.get('failures', {}).items()
-                             if isinstance(v, list) and len(v) == 3 and all(isinstance(x, number) for x in v)}
-            self.recent = [t for t in data.get('recent', []) if isinstance(t, number)]
-            self.locked_until = float(data.get('locked_until', 0))
+            now, time_ok = self.clock(), self._time
+            sessions = {k: v for k, v in data.get('sessions', {}).items()
+                        if isinstance(v, list) and len(v) == 2 and all(map(time_ok, v)) and v[0] > now}
+            failures = {k: v for k, v in data.get('failures', {}).items()
+                        if isinstance(v, list) and len(v) == 3 and isinstance(v[0], int) and not isinstance(v[0], bool)
+                        and v[0] >= 0 and time_ok(v[1]) and time_ok(v[2])}
+            recent = [t for t in data.get('recent', []) if time_ok(t)]
+            locked_until = data.get('locked_until', 0)
+            if not time_ok(locked_until): return
+            self.sessions, self.failures, self.recent, self.locked_until = sessions, failures, recent, float(locked_until)
         except (OSError, ValueError, TypeError, AttributeError):
             self.sessions, self.failures, self.recent, self.locked_until = {}, {}, [], 0.0
 
@@ -181,7 +193,7 @@ class Auth:
         return int(record[1] - now) + 1 if record and record[1] > now else 0
 
     def attempt(self, client, password):
-        """Return ('ok'|'bad'|'locked', seconds to wait). Checks run one at a time, so no burst slips past a limit."""
+        """Return ('ok', new session id) | ('bad', 0) | ('locked', seconds to wait). Checks run one at a time, so no burst slips past a limit."""
         client = client_key(client)
         with self.lock:
             if self.waiting >= MAX_WAITING: return 'locked', 5
@@ -196,9 +208,10 @@ class Auth:
                 good = isinstance(password, str) and len(password) <= MAX_LENGTH and verify_password(password, stored)
                 with self.lock:
                     self._sync()
-                    if good and generation == self.generation:
-                        self.failures.pop(client, None); self._save()
-                        return 'ok', 0
+                    if generation != self.generation: return 'bad', 0   # the password changed meanwhile: not a failure
+                    if good:
+                        self.failures.pop(client, None)
+                        return 'ok', self._issue()
                     self._record_failure(client)
                     return 'bad', 0
         finally:
@@ -224,17 +237,21 @@ class Auth:
     def _key(session_id):
         return hashlib.sha256(session_id.encode()).hexdigest()
 
-    def new_session(self):
+    def _issue(self):
+        """Create a session. The caller holds self.lock."""
         session_id = secrets.token_urlsafe(32)
         now = self.clock()
+        self.sessions = {k: v for k, v in self.sessions.items() if v[0] > now}
+        while len(self.sessions) >= MAX_SESSIONS:
+            del self.sessions[min(self.sessions, key=lambda k: self.sessions[k][1])]
+        self.sessions[self._key(session_id)] = [now + SESSION_SECONDS, now]
+        self._save()
+        return session_id
+
+    def new_session(self):
         with self.lock:
             self._sync()
-            self.sessions = {k: v for k, v in self.sessions.items() if v[0] > now}
-            while len(self.sessions) >= MAX_SESSIONS:
-                del self.sessions[min(self.sessions, key=lambda k: self.sessions[k][1])]
-            self.sessions[self._key(session_id)] = [now + SESSION_SECONDS, now]
-            self._save()
-        return session_id
+            return self._issue()
 
     def check_session(self, session_id):
         """Return (valid, renewed). A valid session's expiry slides forward at most once an hour."""

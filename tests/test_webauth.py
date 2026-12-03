@@ -108,6 +108,24 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(self.auth.attempt('b', PASSWORD + '2')[0], 'ok')
         self.assertFalse(self.auth.check_session(session)[0])
 
+    def test_a_password_rotated_during_the_check_issues_no_session_and_no_failure(self):
+        def rotate(password, stored):
+            webauth.set_password(self.directory.name, PASSWORD + '3'); return True
+        with mock.patch.object(webauth, 'verify_password', rotate):
+            self.assertEqual(self.auth.attempt('a', PASSWORD), ('bad', 0))
+        self.assertFalse(self.auth.sessions); self.assertFalse(self.auth.failures)
+
+    def test_a_good_attempt_returns_a_live_session(self):
+        verdict, session = self.auth.attempt('a', PASSWORD)
+        self.assertEqual(verdict, 'ok'); self.assertTrue(self.auth.check_session(session)[0])
+
+    def test_bad_numbers_in_the_state_file_are_discarded(self):
+        path = pathlib.Path(self.directory.name) / webauth.STATE_FILE
+        for state in ({'locked_until': 1e999}, {'failures': {'a': [1.5, 0, 0]}}, {'failures': {'a': [True, 0, 0]}}):
+            path.write_text(json.dumps({'generation': self.auth.generation, **state}).replace('Infinity', '1e999'))
+            again = webauth.Auth(self.directory.name, self.clock)
+            self.assertEqual(again.attempt('a', PASSWORD)[0], 'ok')
+
     def test_a_burst_cannot_slip_past_the_limits(self):
         import concurrent.futures
         with concurrent.futures.ThreadPoolExecutor(12) as pool:
@@ -143,7 +161,9 @@ class ServerTests(unittest.TestCase):
 
     def request(self, method, path, body=None, headers=None):
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
-        headers = dict(headers or {})
+        headers = {'X-Forwarded-Proto': 'https', **(headers or {})}
+        if method == 'POST': headers.setdefault('Origin', f'https://127.0.0.1:{self.port}')
+        headers = {k: v for k, v in headers.items() if v is not None}
         if body is not None: headers.setdefault('Content-Type', 'application/x-www-form-urlencoded')
         connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse(); data = response.read(); connection.close()
@@ -162,7 +182,7 @@ class ServerTests(unittest.TestCase):
 
     def post_login(self, password, csrf=None, headers=None, send_cookie=True):
         csrf = csrf or self.login_form()
-        sent = {'X-Forwarded-Proto': 'https'}
+        sent = {}
         if send_cookie: sent['Cookie'] = f'{webauth.CSRF_COOKIE}={csrf}'
         sent.update(headers or {})
         return self.request('POST', '/login', urllib.parse.urlencode({'password': password, 'csrf': csrf}), sent)
@@ -211,11 +231,13 @@ class ServerTests(unittest.TestCase):
     def test_cross_origin_and_plain_http_posts_are_refused(self):
         self.assertEqual(self.post_login(PASSWORD, headers={'Origin': 'https://evil.example'})[0].status, 403)
         self.assertEqual(self.post_login(PASSWORD, headers={'X-Forwarded-Proto': 'http'})[0].status, 403)
+        self.assertEqual(self.post_login(PASSWORD, headers={'X-Forwarded-Proto': None})[0].status, 403)
+        self.assertEqual(self.post_login(PASSWORD, headers={'Origin': None})[0].status, 403)
         self.assertEqual(self.post_login(PASSWORD, headers={'Origin': f'http://127.0.0.1:{self.port}'})[0].status, 403)
         self.assertEqual(self.post_login(PASSWORD, headers={'Origin': f'https://127.0.0.1:{self.port}'})[0].status, 303)
         csrf = self.login_form()
         body = urllib.parse.urlencode({'password': PASSWORD, 'csrf': csrf})
-        self.assertEqual(self.request('POST', '/login', body, {'Cookie': f'{webauth.CSRF_COOKIE}={csrf}'})[0].status, 403)
+        self.assertEqual(self.request('POST', '/login', body, {'Cookie': f'{webauth.CSRF_COOKIE}={csrf}', 'X-Forwarded-Proto': None})[0].status, 403)
 
     def test_logout_needs_the_session_bound_token(self):
         cookie = self.sign_in(); session = cookie.split('=', 1)[1]
@@ -232,6 +254,11 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request('POST', '/login', body, {'Cookie': f'{webauth.CSRF_COOKIE}={csrf}', **HTTPS})[0].status, 403)
         response, _ = self.request('POST', '/login', 'x', {**HTTPS, 'Transfer-Encoding': 'chunked', 'Content-Length': '1'})
         self.assertEqual(response.status, 400)
+
+    def test_no_login_form_is_served_over_plain_http(self):
+        response, data = self.request('GET', '/', headers={'X-Forwarded-Proto': None})
+        self.assertEqual(response.status, 400); self.assertNotIn(b'password', data)
+        self.assertEqual(self.request('GET', '/', headers={'X-Forwarded-Proto': 'http'})[0].status, 400)
 
     def test_oversized_body_is_rejected(self):
         response, _ = self.request('POST', '/login', 'password=' + 'a' * 10000, HTTPS)
