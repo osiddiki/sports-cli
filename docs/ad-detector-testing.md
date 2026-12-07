@@ -271,3 +271,21 @@ but has not been evaluated.
 
 `docs/ad-weight-editing-results.md` compares these trained heads with heads
 written and edited by reasoning, and with two Liquid vision-language models.
+
+## Hybrid linear and 6-class MLP heads
+
+To reduce false mutes across sports without sacrificing ad recall, `train_clip_ad_model.py`
+now averages the linear head (with the MobileCLIP2 studio text prior) and a 6-class
+MLP head (`512 -> 128 -> 6`, `LayerNorm`, `GELU`, `Dropout(0.35)`, plus the same
+studio text prior on the `studio` logit). On the same 3-fold held-out evaluation
+(12 broadcasts, 36,425 frames, `ai_ad_mute.Decision`):
+
+| Metric | Linear baseline | Hybrid (Linear+E1 + MLP) |
+|---|---|---|
+| Composite error | 40.89 | 31.06 (-24.0%) |
+| Paid ads muted | 95.72% (5365/5605) | 94.04% (5271/5605) |
+| Arena shows muted | 44.7% (345/771) | 35.3% (272/771) |
+| Game false-mute starts / hr | 3.42 (42 starts) | 2.12 (26 starts) |
+| Game time muted | 1.08% | 0.70% |
+| Studio muted | 3.70% (37/1000) | 1.10% (11/1000) |
+| Bench muted | 2.56% (44/1721) | 1.74% (30/1721) |
