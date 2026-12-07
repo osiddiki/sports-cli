@@ -32,6 +32,29 @@ MODEL, PRETRAINED, SIZE = 'MobileCLIP2-S0', 'dfndr2b', 256
 # Labels that keep sound; ads and arena shows are muted. Promos, breaks and unknown time are left out.
 KEEP = {'broadcast': 1, 'overlay': 1, 'studio': 1, 'bench': 1, 'arena': 0, 'ad': 0}
 STUDIO_WEIGHT = 4.0  # studio desks resemble ad graphics; weighting them keeps the ad head off them
+STUDIO_PROMPTS = (
+    'sports analysts sitting at a studio desk',
+    'a sports news anchor in a studio',
+    'a studio host standing in front of a video wall',
+)
+STUDIO_PRIOR = 18.0
+_STUDIO_VECTOR = None
+
+
+def studio_direction():
+    """Normalized MobileCLIP2 text direction for studio desks, cached in-process."""
+    global _STUDIO_VECTOR
+    if _STUDIO_VECTOR is None:
+        import numpy as np
+        import open_clip
+        import torch
+        model = open_clip.create_model_and_transforms(MODEL, pretrained=PRETRAINED)[0].eval()
+        tok = open_clip.get_tokenizer(MODEL)
+        with torch.no_grad():
+            e = torch.nn.functional.normalize(model.encode_text(tok(list(STUDIO_PROMPTS))), dim=-1).numpy()
+        v = e.mean(0)
+        _STUDIO_VECTOR = (v / np.linalg.norm(v)).astype('float32')
+    return _STUDIO_VECTOR
 
 
 def load_encoder():
@@ -138,7 +161,13 @@ def fit(recordings):
         raise SystemExit('Training needs labeled ad and coverage frames.')
     ad = LogisticRegression(max_iter=3000).fit(x[usable], y, sample_weight=weights)
     show = LogisticRegression(max_iter=3000, class_weight='balanced').fit(x[usable], labels[usable])
-    return {'ad_w': ad.coef_[0].astype('float32'), 'ad_b': np.float32(ad.intercept_[0]),
+    ad_w = ad.coef_[0].astype('float32')
+    ad_b = np.float32(ad.intercept_[0])
+    if STUDIO_PRIOR:
+        t = studio_direction()
+        ad_w = (ad_w + STUDIO_PRIOR * t).astype('float32')
+        ad_b = np.float32(ad_b - STUDIO_PRIOR * float((x[usable][y == 0] @ t).mean()))
+    return {'ad_w': ad_w, 'ad_b': ad_b,
             'show_w': show.coef_.astype('float32'), 'show_b': show.intercept_.astype('float32'),
             'keep': np.array([KEEP[c] for c in show.classes_], 'float32')}
 
