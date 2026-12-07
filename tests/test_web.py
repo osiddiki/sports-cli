@@ -437,14 +437,19 @@ const elements = {
   view: makeElement('view'),
   status: makeElement('status'),
   video: makeElement('video'),
+  'player-wrap': makeElement('player-wrap'),
+  'jump-live': makeElement('jump-live'),
   title: makeElement('title'),
   back: makeElement('back'),
   games: makeElement('games'),
   'tab-sports': makeElement('tab-sports'),
   'tab-tv': makeElement('tab-tv'),
+  'tab-replays': makeElement('tab-replays'),
+  'tab-search': makeElement('tab-search'),
 };
 const chips = makeElement('chips');
 elements.view.querySelector = sel => (sel === '.chips' ? chips : null);
+elements.view.querySelectorAll = () => [];
 
 let nextTimer = 1;
 const timers = new Map();
@@ -515,7 +520,7 @@ vm.runInContext(pageScript, sandbox);
 (async () => {
   // 1. Fatal HLS error when media element is paused from stream failure (not user pause) must retry.
   sandbox.fetch = () => Promise.resolve({ ok: true, json: () => Promise.resolve({url: '/secret/p/a.m3u8', note: ''}) });
-  const btn = { querySelector: () => ({ textContent: 'Stream 1' }) };
+  const btn = { querySelector: () => ({ textContent: 'Stream 1' }), classList: { add() {}, remove() {} } };
   await sandbox.play('league=nba&game=1', 0, btn);
   assert.strictEqual(hlsInstances.length, 1);
   elements.video.emit('playing');
@@ -570,6 +575,68 @@ vm.runInContext(pageScript, sandbox);
         result = subprocess.run([node, '-e', harness], input=script_src, text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, msg=f'stdout={result.stdout}\nstderr={result.stderr}')
         self.assertEqual(result.stdout.strip(), 'OK')
+
+
+class WebFeatureParityTests(unittest.TestCase):
+    def make_web(self):
+        w = web.Web({}, 'tok')
+        self.addCleanup(w.close)
+        return w
+
+    def test_game_list_respects_day_parameter(self):
+        import datetime as dt
+        w = self.make_web()
+        seen = []
+        game = SimpleNamespace(id='1', title='Lakers at Celtics', state='pre',
+                               start=dt.datetime(2026, 12, 5, 20, 0), broadcasts=['ESPN'])
+        with patch.object(app, 'get_games', side_effect=lambda d, lg: (seen.append((d, lg)), [game])[1]):
+            rows = w.game_list('nba', '2026-12-05')
+        self.assertEqual(seen, [(dt.date(2026, 12, 5), 'nba')])
+        self.assertEqual(rows[0]['title'], 'Lakers at Celtics')
+
+    def test_replays_and_replay_listing_disable_backups(self):
+        import datetime as dt
+        w = self.make_web()
+        spec = SimpleNamespace(source='ReplaySite', url='https://example.com')
+        raw_item = SimpleNamespace(source='ReplaySite', title='Lakers vs Celtics', day=dt.date(2026, 12, 5), url='https://example.com/1')
+        grouped_game = SimpleNamespace(title='Lakers vs Celtics', day=dt.date(2026, 12, 5), items=[raw_item])
+        server_obj = SimpleNamespace(label='HD', url='https://example.com/embed/1', referer='https://example.com/')
+        with patch.object(web.replays, 'catalogs', return_value=[spec]), \
+             patch.object(web.replays, 'recent', return_value=[raw_item]), \
+             patch.object(web.replays, 'games', return_value=[grouped_game]), \
+             patch.object(web.replays, 'listings_of', return_value=[raw_item]), \
+             patch.object(web.replays, 'servers', return_value=[server_obj]):
+            rep_list = w.replays_list('nba')
+            self.assertEqual(len(rep_list), 1)
+            rid = rep_list[0]['id']
+            listing = w.listing({'replay': rid})
+            self.assertFalse(listing.live)
+            self.assertEqual(w.backups(listing, 0), [])
+
+    def test_search_finds_games_channels_and_replays(self):
+        import datetime as dt
+        w = self.make_web()
+        game = SimpleNamespace(id='9', title='Los Angeles Lakers at Boston Celtics', state='live',
+                               start=dt.datetime(2026, 12, 6, 20, 0), broadcasts=['ABC'])
+        chan = SimpleNamespace(name='NBA TV', featured=True, sources=[SimpleNamespace(provider='P', label='NBA TV', url='https://x', kind='direct', headers={}, referer='')])
+        with patch.object(app, 'get_games', side_effect=lambda d, lg: [game] if lg == 'nba' else []), \
+             patch.object(w, 'directory', return_value=[chan]), \
+             patch.object(web.replays, 'catalogs', return_value=[]):
+            res = w.search('lakers')
+        self.assertEqual(len(res['games']), 1)
+        self.assertEqual(res['games'][0]['id'], '9')
+
+    def test_play_skips_backup_when_backup_zero(self):
+        w = self.make_web()
+        f1 = app.Feed('A', 'Main', url='https://a.example/1.m3u8', kind='direct')
+        f2 = app.Feed('B', 'Backup', url='https://b.example/2.m3u8', kind='direct')
+        w.listings['c:ESPN'] = web.Listing([f1, f2], live=True)
+        with patch.object(w.player, 'resolve_feed', return_value=('https://cdn.example/main.m3u8', {})), \
+             patch.object(w.player, 'merge_backup') as merge_mock, \
+             patch.object(w, 'register', return_value='/tok/p/abc.m3u8'):
+            out = w.play({'channel': 'ESPN', 'i': '0', 'backup': '0'})
+        merge_mock.assert_not_called()
+        self.assertEqual(out['url'], '/tok/p/abc.m3u8')
 
 
 if __name__ == '__main__':

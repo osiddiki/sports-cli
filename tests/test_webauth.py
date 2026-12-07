@@ -294,3 +294,12 @@ class ServerTests(unittest.TestCase):
         connection = http.client.HTTPConnection('127.0.0.1', server.server_address[1], timeout=10)
         connection.request('GET', '/tok/'); self.assertEqual(connection.getresponse().status, 200)
         connection.close()
+
+    def test_favicon_fetch_does_not_invalidate_login_csrf(self):
+        csrf = self.login_form()
+        fav, _ = self.request('GET', '/favicon.ico', headers={'Cookie': f'{webauth.CSRF_COOKIE}={csrf}'})
+        self.assertEqual(fav.status, 204)
+        self.assertNotIn(webauth.CSRF_COOKIE, self.cookies(fav))
+        resp, _ = self.post_login(PASSWORD, csrf=csrf)
+        self.assertEqual(resp.status, 303)
+        self.assertEqual(resp.headers['Location'], '/tok/')

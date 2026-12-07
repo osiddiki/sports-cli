@@ -27,14 +27,14 @@ import urllib.error
 import urllib.parse
 from collections import OrderedDict
 
-from . import app, providers, relay, remote, tv, webauth
+from . import app, providers, relay, remote, replays, smart_search, tv, webauth
 
 PORT = 8765
 MIN_VISIBLE = 5
 CHANNEL_TTL = 600
 PROXY_LIMIT = 8000
 URI_ATTRIBUTE = re.compile(r'URI="([^"]+)"')
-COMPRESSIBLE_ROUTES = {'api/leagues', 'api/games', 'api/channels', 'api/sources'}
+COMPRESSIBLE_ROUTES = {'api/leagues', 'api/games', 'api/channels', 'api/sources', 'api/replays', 'api/search'}
 
 
 class Listing:
@@ -75,6 +75,8 @@ class Web:
         self.lock = threading.Lock()
         self.listings, self.proxied = {}, OrderedDict()
         self.games, self.channels = {}, (0, [])
+        self.replay_games = OrderedDict()
+        self.team_index = None
         self.checks = concurrent.futures.ThreadPoolExecutor(6)
         self.remote = None
 
@@ -89,11 +91,86 @@ class Web:
     def leagues(self):
         return [{'id': key, 'name': value[0]} for key, value in app.LEAGUES.items()]
 
-    def game_list(self, league):
-        games = app.get_games(app.default_day(), league)
+    def game_list(self, league, day_str=None):
+        try:
+            day = dt.date.fromisoformat(day_str) if day_str else app.default_day()
+        except ValueError:
+            day = app.default_day()
+        games = app.get_games(day, league)
         with self.lock: self.games.update({(league, game.id): game for game in games})
         return [{'id': game.id, 'title': game.title, 'state': game.state,
                  'start': game.start.isoformat(), 'tv': ', '.join(game.broadcasts)} for game in games]
+
+    def replay_leagues(self):
+        return [{'id': key, 'name': value[0]} for key, value in app.LEAGUES.items() if replays.catalogs(key)]
+
+    def replays_list(self, league):
+        specs = replays.catalogs(league)
+        if not specs:
+            return []
+        raw_items = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(specs)) as pool:
+            for items in pool.map(lambda spec: replays.recent(spec, pages=1), specs):
+                raw_items.extend(items)
+        grouped = replays.games(raw_items, league)
+        out = []
+        with self.lock:
+            for game in grouped:
+                rid = hashlib.sha256(f'{league}:{game.title}:{game.day}'.encode()).hexdigest()[:16]
+                self.replay_games[rid] = game
+                self.replay_games.move_to_end(rid)
+                while len(self.replay_games) > 250:
+                    self.replay_games.popitem(last=False)
+                out.append({'id': rid, 'title': game.title, 'day': replays.day_heading(game.day),
+                            'count': len(replays.listings_of(game))})
+        return out
+
+    def search(self, query_text):
+        q = (query_text or '').strip()
+        if not q:
+            return {'games': [], 'channels': [], 'replays': []}
+        with self.lock:
+            if self.team_index is None:
+                self.team_index = smart_search.default_index()
+            index = self.team_index
+        parsed = smart_search.parse_query(q)
+        plan = smart_search.make_plan(index, parsed, limit=3)
+        day = parsed.date or app.default_day()
+        words = [w.lower() for w in q.split() if len(w) >= 2] or [q.lower()]
+
+        def fetch_league(lg):
+            try:
+                return lg, app.get_games(day, lg)
+            except Exception:
+                return lg, []
+
+        games_out = []
+        target_leagues = list(plan.leagues) or ['nba', 'nfl', 'nhl']
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(target_leagues)) as pool:
+            for lg, games in pool.map(fetch_league, target_leagues):
+                with self.lock:
+                    self.games.update({(lg, g.id): g for g in games})
+                for g in games:
+                    hay = f'{g.title} {" ".join(g.broadcasts)}'.lower()
+                    if all(w in hay for w in words) or any(t.full.lower() in hay or t.nickname.lower() in hay for t in plan.teams):
+                        games_out.append({'league': lg, 'id': g.id, 'title': g.title, 'state': g.state,
+                                          'start': g.start.isoformat(), 'tv': ', '.join(g.broadcasts)})
+
+        channels_out = [{'name': c.name, 'featured': c.featured, 'count': len(c.sources)}
+                        for c in self.directory()
+                        if all(w in c.name.lower() for w in words)][:40]
+
+        replays_out = []
+        replay_leagues = [lg for lg in (list(plan.leagues) or ['nba']) if replays.catalogs(lg)]
+        if parsed.intent == 'replay' or len(q) >= 2:
+            for lg in replay_leagues[:2]:
+                try:
+                    for item in self.replays_list(lg):
+                        if all(w in item['title'].lower() for w in words):
+                            replays_out.append({**item, 'league': lg})
+                except Exception:
+                    continue
+        return {'games': games_out[:40], 'channels': channels_out, 'replays': replays_out[:40]}
 
     def directory(self):
         with self.lock: loaded, channels = self.channels
@@ -109,29 +186,51 @@ class Web:
     def listing(self, query):
         if 'channel' in query:
             name = 'c:' + query['channel']
+        elif 'replay' in query:
+            name = 'r:' + query['replay']
         else:
             name = f"g:{query['league']}:{query['game']}"
         with self.lock: found = self.listings.get(name)
         if found and (query.get('refresh') != '1'): return found
+        live = True
         if name.startswith('c:'):
             channel = next((item for item in self.directory() if item.name == query['channel']), None)
             if channel is None: raise KeyError('channel not found; reload the channel list')
             feeds = [app.Feed(source.provider, source.label, url=source.url, kind=source.kind,
                               headers=dict(source.headers), metadata={'referer': source.referer} if source.referer else {})
                      for source in channel.sources]
+        elif name.startswith('r:'):
+            live = False
+            with self.lock: game = self.replay_games.get(query['replay'])
+            if game is None: raise KeyError('unknown replay; reload the replay list')
+            feeds, error = [], None
+            for item in replays.listings_of(game):
+                try:
+                    servers = replays.servers(item)
+                except (OSError, ValueError) as exc:
+                    error = exc
+                    continue
+                for server in servers:
+                    feeds.append(app.Feed(item.source, server.label, url=server.url, kind='candidate',
+                                          note='replay server; resolved when selected',
+                                          metadata={'referer': server.referer,
+                                                    'provider': urllib.parse.urlsplit(server.url).hostname or ''}))
+            if error is not None and not feeds:
+                raise error
         else:
             with self.lock: game = self.games.get((query['league'], query['game']))
             if game is None: raise KeyError('unknown game; reload the schedule')
             feeds, _ = app.fetch_feeds(game, dict(self.config))
             feeds = [feed for feed in feeds if feed.kind != 'web']
-        found = Listing(feeds)
+        found = Listing(feeds, live=live)
         with self.lock:
             self.listings[name] = found
             if len(self.listings) > 40: self.listings.pop(next(iter(self.listings)))
-        for index, feed in enumerate(feeds[:80]):
-            if feed.kind in ('sf', 'direct', 'candidate'):
-                found.checks[index] = ('checking', None, None)
-                self.checks.submit(self.check, found, index)
+        if live:
+            for index, feed in enumerate(feeds[:80]):
+                if feed.kind in ('sf', 'direct', 'candidate'):
+                    found.checks[index] = ('checking', None, None)
+                    self.checks.submit(self.check, found, index)
         return found
 
     def check(self, found, index):
@@ -149,7 +248,7 @@ class Web:
         found = self.listing(query)
         index = int(query['i'])
         feed = found.feeds[index]
-        backups = self.backups(found, index)
+        backups = self.backups(found, index) if (found.live and query.get('backup') != '0') else []
         pool = concurrent.futures.ThreadPoolExecutor(len(backups)) if backups else None
         pending = [(pool.submit(self.player.resolve_feed, found.feeds[i]), found.feeds[i]) for i in backups] if pool else []
         try:
@@ -309,8 +408,8 @@ button{background:#2a6df4;border:0}.err{color:#ff8080;margin:0}</style></head><b
 <input type="password" name="password" placeholder="Password" autocomplete="current-password" autofocus required maxlength="256">
 <input type="hidden" name="csrf" value="__CSRF__"><button>Sign in</button></form></body></html>"""
 
-LOGOUT = """<form method="post" action="/logout" style="position:fixed;right:8px;bottom:8px;margin:0;opacity:.7">
-<input type="hidden" name="csrf" value="__CSRF__"><button style="font-size:12px;padding:4px 8px">Sign out</button></form>"""
+LOGOUT = """<form method="post" action="/logout" class="logout-form">
+<input type="hidden" name="csrf" value="__CSRF__"><button class="tab">Sign out</button></form>"""
 
 
 def start(config, host='0.0.0.0', port=PORT):
@@ -364,8 +463,10 @@ def start(config, host='0.0.0.0', port=PORT):
             self.end_headers()
 
         def login_page(self, status=200, message='', wait=0):
-            csrf = secrets.token_urlsafe(24)
-            self.extra.append(self.cookie(webauth.CSRF_COOKIE, csrf))
+            existing = self.cookies().get(webauth.CSRF_COOKIE, '')
+            csrf = existing if len(existing) >= 16 and all(c.isalnum() or c in '-_' for c in existing) else secrets.token_urlsafe(24)
+            if csrf != existing:
+                self.extra.append(self.cookie(webauth.CSRF_COOKIE, csrf))
             note = f'<p class="err">{html.escape(message)}</p>' if message else ''
             body = LOGIN.replace('__NOTE__', note).replace('__CSRF__', csrf).encode()
             if wait: self.extra.append(f'Retry-After: {wait}')
@@ -464,6 +565,8 @@ def start(config, host='0.0.0.0', port=PORT):
                 self.close_connection = True
                 return self.reply(400, b'Bad request', 'text/plain')
             prefix = f'/{token}/'
+            if parts.path == '/favicon.ico':
+                return self.reply(204, b'', 'image/x-icon')
             if auth.enabled:
                 if not self.secure_transport():
                     self.close_connection = True
@@ -487,16 +590,19 @@ def start(config, host='0.0.0.0', port=PORT):
             try:
                 if path in ('', 'index.html'):
                     page = PAGE
-                    if auth.enabled:
-                        page = page.replace('</body>', LOGOUT.replace('__CSRF__', auth.csrf_for(self.session)) + '</body>')
+                    logout = LOGOUT.replace('__CSRF__', auth.csrf_for(self.session)) if auth.enabled else ''
+                    page = page.replace('<!--LOGOUT-->', logout)
                     return self.reply(200, page.encode(), 'text/html; charset=utf-8', compress=True)
                 if path == 'manifest.json': return self.reply(200, MANIFEST.encode(), 'application/manifest+json')
                 if path.startswith('p/'):
                     body, kind = web.proxy(path[2:].split('.')[0])
                     return self.reply(200, body, kind)
                 routes = {'api/leagues': lambda: web.leagues(),
-                          'api/games': lambda: web.game_list(query.get('league', 'nba')),
+                          'api/games': lambda: web.game_list(query.get('league', 'nba'), query.get('day')),
                           'api/channels': web.channel_list,
+                          'api/replay_leagues': web.replay_leagues,
+                          'api/replays': lambda: web.replays_list(query.get('league', 'nba')),
+                          'api/search': lambda: web.search(query.get('q', '')),
                           'api/sources': lambda: {'sources': web.listing(query).rows()},
                           'api/play': lambda: web.play(query),
                           'api/app/view': lambda: web.screen().view(),
@@ -559,31 +665,42 @@ PAGE = r'''<!doctype html>
 a{color:inherit;text-decoration:none}
 body{margin:0;background:var(--bg);color:var(--text);font:16px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
   padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
-header{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line);padding:10px 16px;display:flex;gap:8px;align-items:center}
-header h1{font-size:17px;margin:0;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-button,.tab{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px}
+header{position:sticky;top:0;z-index:2;background:rgba(11,13,16,.94);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+.hdr{max-width:820px;margin:0 auto;padding:10px 16px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+header h1{font-size:17px;margin:0;flex:1;min-width:90px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+button,.tab{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:7px 11px;cursor:pointer;font-size:14px}
+button:hover,.tab:hover{border-color:#3a434d}
 .tab.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.logout-form{margin:0;display:inline-flex}
 #back{display:none}
-main{padding:12px 16px 40px}
-.chips{display:flex;gap:8px;overflow-x:auto;padding-bottom:8px;margin-bottom:8px}
+main{max-width:820px;margin:0 auto;padding:12px 16px 40px}
+.chips{display:flex;gap:8px;overflow-x:auto;padding-bottom:8px;margin-bottom:8px;scrollbar-width:none}
+.chips::-webkit-scrollbar{display:none}
 .chips button{white-space:nowrap}
+.bar{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap}
+.bar .spacer{flex:1}
+.date-label{font-weight:600;font-size:15px;min-width:110px;text-align:center}
 .row{display:block;width:100%;text-align:left;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:0 0 8px;color:var(--text)}
+.row.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
 .row .t{font-weight:600}
 .row .s{color:var(--muted);font-size:14px;margin-top:2px}
-.live{color:var(--bad);font-weight:700;font-size:13px;margin-right:6px}
-.Smooth{color:var(--good)}.OK{color:var(--good)}.lag{color:var(--warn)}.fail{color:var(--bad)}
+.live{color:var(--bad);font-weight:700;font-size:12px;margin-right:6px;letter-spacing:.03em}
+.sec{font-size:13px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin:16px 0 8px}
+.Smooth,.OK{color:var(--good)}.lag{color:var(--warn)}.fail{color:var(--bad)}
 input{width:100%;font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px}
-video{width:100%;background:#000;border-radius:12px;aspect-ratio:16/9;display:none;margin-bottom:8px}
+#player-wrap{display:none;margin-bottom:10px}
+video{width:100%;background:#000;border-radius:12px;aspect-ratio:16/9;display:block;margin-bottom:8px}
 #status{color:var(--muted);font-size:14px;margin:6px 0 10px;min-height:1em}
 .muted{color:var(--muted)}
 </style></head><body>
-<header><button id="back" onclick="history.back()">&larr;</button><h1 id="title">Sports</h1>
-<a class="tab" id="tab-sports" href="#/">Sports</a><a class="tab" id="tab-tv" href="#/tv">TV</a></header>
-<main><video id="video" controls playsinline autoplay></video><div id="status"></div><div id="view"></div></main>
+<header><div class="hdr"><button id="back" onclick="history.back()">&larr;</button><h1 id="title">Sports</h1>
+<a class="tab" id="tab-sports" href="#/">Sports</a><a class="tab" id="tab-tv" href="#/tv">TV</a><a class="tab" id="tab-replays" href="#/replays">Replays</a><a class="tab" id="tab-search" href="#/search">Search</a><!--LOGOUT--></div></header>
+<main><div id="player-wrap"><video id="video" controls playsinline autoplay></video><div class="bar"><button id="jump-live" onclick="jumpLive()">Jump to live</button></div></div><div id="status"></div><div id="view"></div></main>
 <script>
-const view = document.getElementById('view'), statusLine = document.getElementById('status'), video = document.getElementById('video');
-let hls = null, timer = null, channels = null, showFailed = false, route = 0;
-let playback = null;
+const view = document.getElementById('view'), statusLine = document.getElementById('status'), video = document.getElementById('video'), playerWrap = document.getElementById('player-wrap'), jumpLiveBtn = document.getElementById('jump-live');
+let hls = null, timer = null, channels = null, replayLeagues = null, showFailed = false, sideFilter = 'all', route = 0;
+let backupEnabled = localStorage.getItem('backup') !== '0';
+let playback = null, activeSourceIdx = null;
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 async function api(path) {
   const r = await fetch(path); const data = await r.json().catch(() => ({error: 'Bad reply'}));
@@ -605,8 +722,9 @@ function browserHls() {
 function frame(title, back, tab) {
   document.getElementById('title').textContent = title;
   document.getElementById('back').style.display = back ? 'block' : 'none';
-  document.getElementById('tab-sports').classList.toggle('on', tab === 'sports');
-  document.getElementById('tab-tv').classList.toggle('on', tab === 'tv');
+  for (const name of ['sports', 'tv', 'replays', 'search']) {
+    document.getElementById('tab-' + name).classList.toggle('on', tab === name);
+  }
 }
 function cancelRetry(session) {
   if (!session) return;
@@ -617,8 +735,9 @@ function cancelRetry(session) {
 function stop() {
   cancelRetry(playback);
   playback = null;
+  activeSourceIdx = null;
   clearHls();
-  video.pause(); video.removeAttribute('src'); video.load(); video.style.display = 'none';
+  video.pause(); video.removeAttribute('src'); video.load(); playerWrap.style.display = 'none';
 }
 function clearHls() {
   const previous = hls;
@@ -631,9 +750,26 @@ function requestPlayback(session) {
     if (playback === session && error.name === 'NotAllowedError') say('Tap play to continue.');
   });
 }
+function jumpLive() {
+  if (hls && hls.liveSyncPosition) { video.currentTime = hls.liveSyncPosition; }
+  else if (video.seekable?.length) { video.currentTime = video.seekable.end(video.seekable.length - 1); }
+}
+function todayStr() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+function shiftDay(dayStr, delta) {
+  const [y, m, d] = dayStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + delta));
+  return dt.toISOString().slice(0, 10);
+}
+function formatDay(dayStr) {
+  if (dayStr === todayStr()) return 'Today';
+  const [y, m, d] = dayStr.split('-').map(Number);
+  return new Date(y, m - 1, d).toLocaleDateString([], {weekday: 'short', month: 'short', day: 'numeric'});
+}
 
 function retryPlayback(session, restart) {
-  // Retry even when a fatal stream failure leaves video.paused true; only an explicit user pause suppresses retries.
   if (playback !== session || session.userPaused) return;
   if (session.probing) {
     cancelRetry(session);
@@ -682,22 +818,23 @@ function startHls(session) {
   player.attachMedia(video);
 }
 
-async function sports(league) {
+async function sports(league, day) {
   league = league || localStorage.getItem('league') || 'nba';
+  day = day || todayStr();
   try { localStorage.setItem('league', league); } catch (e) {}
   frame('Sports', false, 'sports'); stop();
-  view.innerHTML = '<div class="chips"></div><div id="games" class="muted">Loading games...</div>';
+  view.innerHTML = `<div class="chips"></div><div class="bar"><a href="#/league/${league}/${shiftDay(day, -1)}"><button>&lsaquo; Prev</button></a><span class="date-label">${esc(formatDay(day))}</span><a href="#/league/${league}/${shiftDay(day, 1)}"><button>Next &rsaquo;</button></a><span class="spacer"></span>${day !== todayStr() ? `<a href="#/league/${league}"><button>Today</button></a>` : ''}</div><div id="games" class="muted">Loading games...</div>`;
   const chips = view.querySelector('.chips'), list = document.getElementById('games'), mine = route;
   api('api/leagues').then(leagues => {
     if (mine !== route) return;
-    chips.innerHTML = leagues.map(l => `<a href="#/league/${l.id}"><button class="${l.id === league ? 'tab on' : ''}">${esc(l.name)}</button></a>`).join('');
+    chips.innerHTML = leagues.map(l => `<a href="#/league/${l.id}/${day}"><button class="${l.id === league ? 'tab on' : ''}">${esc(l.name)}</button></a>`).join('');
     chips.querySelector('.on')?.scrollIntoView({inline: 'center', block: 'nearest'});
   }).catch(() => { if (mine === route) chips.textContent = 'Could not load leagues.'; });
   try {
-    const games = await api('api/games?league=' + league); if (mine !== route) return;
+    const games = await api('api/games?league=' + encodeURIComponent(league) + '&day=' + encodeURIComponent(day)); if (mine !== route) return;
     list.className = '';
     list.innerHTML = games.length ? games.map(g => `<a class="row" href="#/game/${league}/${g.id}"><div class="t">${g.state === 'live' ? '<span class="live">LIVE</span>' : ''}${esc(g.title)}</div><div class="s">${new Date(g.start).toLocaleString([], {weekday:'short', hour:'numeric', minute:'2-digit'})}${g.tv ? ' · ' + esc(g.tv) : ''}</div></a>`).join('')
-      : '<p class="muted">No live or upcoming games today.</p>';
+      : '<p class="muted">No live or upcoming games for this date.</p>';
   } catch (e) { list.textContent = 'Could not load games: ' + e.message; }
 }
 
@@ -718,38 +855,96 @@ async function tvList() {
   q.oninput = draw; draw();
 }
 
-async function sources(query, title, tab) {
-  frame(title, true, tab); stop();
-  view.innerHTML = '<p class="muted">Finding sources...</p>';
-  const mine = route;
-  const draw = async () => {
-    if (mine !== route) return;
-    let data;
-    try { data = await api('api/sources?' + query); } catch (e) { view.innerHTML = '<p>Could not find sources: ' + esc(e.message) + '</p>'; return; }
-    if (mine !== route) return;
-    const rows = data.sources, hidden = rows.filter(r => r.hidden).length;
-    const visible = rows.filter(r => showFailed || !r.hidden);
-    const cls = s => s.startsWith('Smooth') || s.startsWith('OK') ? 'OK' : s.startsWith('May lag') ? 'lag' : /Failed|HTTP/.test(s) ? 'fail' : '';
-    view.innerHTML = (visible.length ? visible.map(r => `<button class="row" onclick="play(${esc(JSON.stringify(query))}, ${r.i}, this)"><div class="t">${esc(r.name)}</div><div class="s"><span class="${cls(r.status)}">${esc(r.status)}</span> · ${esc(r.quality)}${r.side !== '-' ? ' · ' + esc(r.side) : ''}${r.detail ? ' · ' + esc(r.detail) : ''}</div></button>`).join('') : '<p class="muted">No sources found yet. Try again closer to start time.</p>')
-      + (hidden ? `<button onclick="showFailed=!showFailed;refresh()">${showFailed ? 'Hide' : 'Show'} ${hidden} failed</button>` : '');
-    if (rows.some(r => r.status === 'Checking')) timer = setTimeout(draw, 2000);
-  };
-  window.refresh = () => { clearTimeout(timer); draw(); };
-  draw();
+async function replaysView(league) {
+  frame('Replays', false, 'replays'); stop();
+  view.innerHTML = '<div class="chips"></div><div id="rep" class="muted">Loading replays...</div>';
+  const chips = view.querySelector('.chips'), box = document.getElementById('rep'), mine = route;
+  try { replayLeagues = replayLeagues || await api('api/replay_leagues'); } catch (e) { box.textContent = 'Could not load replay leagues.'; return; }
+  if (mine !== route) return;
+  league = league || (replayLeagues[0]?.id || 'nba');
+  chips.innerHTML = replayLeagues.map(l => `<a href="#/replays/${l.id}"><button class="${l.id === league ? 'tab on' : ''}">${esc(l.name)}</button></a>`).join('');
+  chips.querySelector('.on')?.scrollIntoView({inline: 'center', block: 'nearest'});
+  try {
+    const items = await api('api/replays?league=' + encodeURIComponent(league)); if (mine !== route) return;
+    box.className = '';
+    box.innerHTML = items.length ? items.map(r => `<a class="row" href="#/replay/${encodeURIComponent(r.id)}/${encodeURIComponent(r.title)}"><div class="t">${esc(r.title)}</div><div class="s">${esc(r.day)} · ${r.count} source${r.count === 1 ? '' : 's'}</div></a>`).join('')
+      : '<p class="muted">No replays found for this league.</p>';
+  } catch (e) { box.textContent = 'Could not load replays: ' + e.message; }
 }
 
-async function play(query, i, button) {
-  stop(); say('Opening ' + button.querySelector('.t').textContent + '...');
+async function searchView(initial) {
+  frame('Search', false, 'search'); stop();
+  view.innerHTML = `<input id="sq" placeholder="Search teams, games, channels, or replays" autocomplete="off" value="${esc(initial || '')}"><div id="sr" class="muted">Type a team, matchup, or channel name.</div>`;
+  const sq = document.getElementById('sq'), box = document.getElementById('sr'), mine = route;
+  let debounce = null;
+  const run = async () => {
+    const q = sq.value.trim();
+    if (!q) { box.className = 'muted'; box.textContent = 'Type a team, matchup, or channel name.'; return; }
+    box.className = 'muted'; box.textContent = 'Searching...';
+    try {
+      const res = await api('api/search?q=' + encodeURIComponent(q)); if (mine !== route) return;
+      let html = '';
+      if (res.games?.length) {
+        html += '<div class="sec">Live &amp; Upcoming</div>' + res.games.map(g => `<a class="row" href="#/game/${g.league}/${g.id}"><div class="t">${g.state === 'live' ? '<span class="live">LIVE</span>' : ''}${esc(g.title)}</div><div class="s">${esc(g.league.toUpperCase())} · ${new Date(g.start).toLocaleString([], {weekday:'short', hour:'numeric', minute:'2-digit'})}${g.tv ? ' · ' + esc(g.tv) : ''}</div></a>`).join('');
+      }
+      if (res.channels?.length) {
+        html += '<div class="sec">Channels</div>' + res.channels.map(c => `<a class="row" href="#/channel/${encodeURIComponent(c.name)}"><div class="t">${esc(c.name)}</div><div class="s">${c.count} source${c.count === 1 ? '' : 's'}</div></a>`).join('');
+      }
+      if (res.replays?.length) {
+        html += '<div class="sec">Replays</div>' + res.replays.map(r => `<a class="row" href="#/replay/${encodeURIComponent(r.id)}/${encodeURIComponent(r.title)}"><div class="t">${esc(r.title)}</div><div class="s">${esc(r.day)} · ${r.count} source${r.count === 1 ? '' : 's'}</div></a>`).join('');
+      }
+      box.className = '';
+      box.innerHTML = html || '<p class="muted">No matches found.</p>';
+    } catch (e) { if (mine === route) box.textContent = 'Search failed: ' + e.message; }
+  };
+  sq.oninput = () => { clearTimeout(debounce); debounce = setTimeout(run, 250); };
+  sq.focus();
+  if (initial) run();
+}
+
+async function sources(query, title, tab, isLive = true) {
+  frame(title, true, tab); stop();
+  sideFilter = 'all';
+  view.innerHTML = '<p class="muted">Finding sources...</p>';
+  const mine = route;
+  const draw = async (forceRefresh = false) => {
+    if (mine !== route) return;
+    let data;
+    try { data = await api('api/sources?' + query + (forceRefresh ? '&refresh=1' : '')); } catch (e) { view.innerHTML = '<p>Could not find sources: ' + esc(e.message) + '</p>'; return; }
+    if (mine !== route) return;
+    const rows = data.sources, hidden = rows.filter(r => r.hidden).length;
+    const sides = new Set(rows.map(r => r.side).filter(s => s && s !== '-'));
+    let visible = rows.filter(r => showFailed || !r.hidden);
+    if (sideFilter !== 'all') visible = visible.filter(r => r.side === sideFilter);
+    const cls = s => s.startsWith('Smooth') || s.startsWith('OK') ? 'OK' : s.startsWith('May lag') ? 'lag' : /Failed|HTTP/.test(s) ? 'fail' : '';
+    const controls = `<div class="bar"><button onclick="refresh(true)">Refresh</button>${sides.size > 1 ? `<button class="${sideFilter === 'all' ? 'tab on' : ''}" onclick="sideFilter='all';refresh()">All</button>${[...sides].map(s => `<button class="${sideFilter === s ? 'tab on' : ''}" onclick="sideFilter='${esc(s)}';refresh()">${esc(s)}</button>`).join('')}` : ''}<span class="spacer"></span>${isLive ? `<button class="${backupEnabled ? 'tab on' : ''}" onclick="toggleBackup()">Backup: ${backupEnabled ? 'on' : 'off'}</button>` : ''}</div>`;
+    view.innerHTML = controls
+      + (visible.length ? visible.map(r => `<button class="row ${activeSourceIdx === r.i ? 'active' : ''}" onclick="play(${esc(JSON.stringify(query))}, ${r.i}, this, ${isLive})"><div class="t">${esc(r.name)}</div><div class="s"><span class="${cls(r.status)}">${esc(r.status)}</span> · ${esc(r.quality)}${r.side !== '-' ? ' · ' + esc(r.side) : ''}${r.detail ? ' · ' + esc(r.detail) : ''}</div></button>`).join('') : '<p class="muted">No sources found yet. Try again closer to start time.</p>')
+      + (hidden ? `<button onclick="showFailed=!showFailed;refresh()">${showFailed ? 'Hide' : 'Show'} ${hidden} failed</button>` : '');
+    if (rows.some(r => r.status === 'Checking')) timer = setTimeout(() => draw(false), 2000);
+  };
+  window.refresh = (force = false) => { clearTimeout(timer); draw(force); };
+  window.toggleBackup = () => { backupEnabled = !backupEnabled; try { localStorage.setItem('backup', backupEnabled ? '1' : '0'); } catch (e) {} refresh(); };
+  draw(false);
+}
+
+async function play(query, i, button, isLive = true) {
+  stop(); activeSourceIdx = i;
+  for (const el of view.querySelectorAll('.row')) el.classList.remove('active');
+  button.classList.add('active');
+  say('Opening ' + button.querySelector('.t').textContent + '...');
   const session = playback = {retries: 0, userPaused: false, restarting: false};
   try {
-    const [data, Hls] = await Promise.all([api('api/play?' + query + '&i=' + i), browserHls()]);
+    const urlPath = 'api/play?' + query + '&i=' + i + (isLive && !backupEnabled ? '&backup=0' : '');
+    const [data, Hls] = await Promise.all([api(urlPath), browserHls()]);
     if (playback !== session) return;
     session.url = data.url;
     session.note = data.note;
     if (Hls?.isSupported()) { session.Hls = Hls; startHls(session); }
     else if (video.canPlayType('application/vnd.apple.mpegurl')) video.src = data.url;
     else { say('This browser cannot play HLS video.'); return; }
-    video.style.display = 'block';
+    jumpLiveBtn.style.display = isLive ? 'inline-block' : 'none';
+    playerWrap.style.display = 'block';
     requestPlayback(session);
     scrollTo({top: 0, behavior: 'smooth'});
   } catch (e) {
@@ -762,7 +957,6 @@ video.addEventListener('error', () => {
   else say('The player stopped. Try another source.');
 });
 video.addEventListener('pause', () => {
-  // Distinguish an explicit user pause from pauses caused by stop(), restart/reload, end-of-stream, or a media error.
   if (!playback || !playback.started || playback.restarting || video.ended || video.error) return;
   playback.userPaused = true;
   cancelRetry(playback);
@@ -786,9 +980,12 @@ function go() {
   route++; clearTimeout(timer); say('');
   const parts = location.hash.replace(/^#\/?/, '').split('/');
   if (parts[0] === 'tv') return tvList();
-  if (parts[0] === 'league') return sports(parts[1]);
-  if (parts[0] === 'game') return sources(`league=${parts[1]}&game=${parts[2]}`, 'Sources', 'sports');
-  if (parts[0] === 'channel') return sources('channel=' + parts[1], decodeURIComponent(parts[1]), 'tv');
+  if (parts[0] === 'replays') return replaysView(parts[1]);
+  if (parts[0] === 'search') return searchView(parts[1] ? decodeURIComponent(parts[1]) : '');
+  if (parts[0] === 'league') return sports(parts[1], parts[2]);
+  if (parts[0] === 'game') return sources(`league=${parts[1]}&game=${parts[2]}`, 'Sources', 'sports', true);
+  if (parts[0] === 'channel') return sources('channel=' + parts[1], decodeURIComponent(parts[1]), 'tv', true);
+  if (parts[0] === 'replay') return sources('replay=' + parts[1], decodeURIComponent(parts[2] || 'Replay'), 'replays', false);
   return sports();
 }
 addEventListener('hashchange', go); go();
