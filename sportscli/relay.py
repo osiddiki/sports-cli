@@ -233,6 +233,8 @@ class Merged:
     RETURN_AFTER = 30  # seconds the chosen source must stay healthy before playback returns to it
     PREPARE_WAIT = 6   # seconds a backup's playlist may take before playback starts without it
     LAG_MEMORY = 300   # seconds a source left for being too slow is not switched back to for speed
+    HEDGE_MIN = 1.0    # minimum wait before racing a mirror or backup on a slow segment
+    HEDGE_MAX = 2.5    # maximum wait before racing a mirror on a slow segment
 
     def __init__(self, relay, sid, sources, heights=None):
         self.relay, self.sid = relay, sid
@@ -259,6 +261,7 @@ class Merged:
         self.clock_offset = {}  # backup index -> (primary_pts - backup_pts) % (1 << 33) for different encoders
         self.kept = list(range(len(sources)))  # which of the offered sources survived prepare, in order
         self.loader = concurrent.futures.ThreadPoolExecutor(max_workers=len(sources) + 4)
+        self.hedge_pool = concurrent.futures.ThreadPoolExecutor(max_workers=6)
         self.return_probe = None
         self.rewind = None
 
@@ -402,6 +405,7 @@ class Merged:
         self.stopped.set()
         self.disable_rewind()
         self.loader.shutdown(wait=False)
+        self.hedge_pool.shutdown(wait=False)
 
     def disable_rewind(self):
         with self.lock:
@@ -536,7 +540,11 @@ class Merged:
                 self.loads[index] = self.loader.submit(self.load, index)
         playlist = self.sources[self.active]['playlist']
         # Waiting longer than the stall window would leave the backups' last updates looking stale too.
-        concurrent.futures.wait([self.loads[self.active]], timeout=max(3, 1.5 * playlist.target + .5) if playlist else 8)
+        if playlist is not None and self.backup_ready():
+            wait_timeout = max(2.0, min(4.0, playlist.target * .65))
+        else:
+            wait_timeout = max(3, 1.5 * playlist.target + .5) if playlist else 8
+        concurrent.futures.wait([self.loads[self.active]], timeout=wait_timeout)
         for index, future in list(self.loads.items()):
             if not future.done(): continue
             del self.loads[index]
@@ -580,19 +588,80 @@ class Merged:
         aligned = [(segment, i == 0 or segment.discontinuity) for i, segment in enumerate(segments[best:])]
         return aligned, ({first.url: data} if best == position else {})
 
+    def _fetch_one(self, owner, url, timeout, attempts):
+        try:
+            return _media(self.fetch(url, owner['headers'], timeout, attempts=attempts))
+        except (OSError, ValueError, urllib.error.URLError):
+            return None
+
     def _fetch_segment(self, source, segment, timeout):
-        """Download one segment from source or its mirrors, returning (owner, data, elapsed)."""
-        owner, started, data = source, time.monotonic(), None
+        """Download one segment from source or its mirrors, racing a mirror if the active source stalls."""
+        started = time.monotonic()
         candidates = [(source, segment.url), *self.alternates(segment)]
-        for owner, url in candidates:
-            try:
-                # One try on the active source when a mirror or a working backup can take over.
-                attempts = 1 if owner is source and (len(candidates) > 1 or self.backup_ready()) else 2
-                data = _media(self.fetch(url, owner['headers'], timeout, attempts=attempts))
+        if len(candidates) == 1:
+            owner, url = candidates[0]
+            attempts = 1 if self.backup_ready() else 2
+            data = self._fetch_one(owner, url, timeout, attempts)
+            return owner, data, time.monotonic() - started
+
+        # Active source has at least one same-name mirror: hedge after a short wait so a hang never stalls playback.
+        primary_fut = self.hedge_pool.submit(self._fetch_one, source, segment.url, timeout, 1)
+        hedge = max(self.HEDGE_MIN, min(self.HEDGE_MAX, segment.duration * (.3 if source['pace'] and source['pace'][-1] > .75 else .45)))
+        done, _ = concurrent.futures.wait([primary_fut], timeout=hedge)
+        if primary_fut in done:
+            data = primary_fut.result()
+            if data is not None:
+                return source, data, time.monotonic() - started
+        mirror, mirror_url = candidates[1]
+        mirror_fut = self.hedge_pool.submit(self._fetch_one, mirror, mirror_url, timeout, 1)
+        inflight = {mirror_fut: (mirror, mirror_url)}
+        if not primary_fut.done():
+            inflight[primary_fut] = (source, segment.url)
+        deadline = started + timeout
+        while inflight and time.monotonic() < deadline:
+            done, _ = concurrent.futures.wait(
+                inflight, timeout=max(0.05, deadline - time.monotonic()),
+                return_when=concurrent.futures.FIRST_COMPLETED)
+            if not done:
                 break
-            except (OSError, ValueError, urllib.error.URLError):
+            for fut in done:
+                cand_owner, _ = inflight.pop(fut)
+                data = fut.result()
+                if data is not None:
+                    for other in inflight:
+                        other.cancel()
+                    return cand_owner, data, time.monotonic() - started
+        for fut in inflight:
+            fut.cancel()
+        for owner, url in candidates[2:]:
+            data = self._fetch_one(owner, url, timeout, 1)
+            if data is not None:
+                return owner, data, time.monotonic() - started
+        return source, None, time.monotonic() - started
+
+    def _speculative_backup(self):
+        """Fetch the next aligned segment from a healthy backup while the active source hangs."""
+        for index in range(len(self.sources)):
+            if index == self.active or not self.healthy(index):
                 continue
-        return owner, data, time.monotonic() - started
+            backup = self.sources[index]
+            playlist = backup['playlist']
+            if not playlist:
+                continue
+            plan = self.timeline.plan(index, playlist)
+            prefetched = {}
+            if self.timeline.needs_alignment(index, plan):
+                plan, prefetched = self.align(backup, playlist.segments, plan)
+            if not plan:
+                continue
+            segment, discontinuity = plan[0]
+            data = prefetched.get(segment.url)
+            if data is None:
+                timeout = max(4, min(15, segment.duration * 1.5))
+                data = self._fetch_one(backup, segment.url, timeout, 1)
+            if data is not None:
+                return index, segment, discontinuity, data
+        return None
 
     def pump(self, prepared=None):
         source = self.sources[self.active]
@@ -619,10 +688,52 @@ class Merged:
             if data is not None:
                 owner, elapsed, used_candidates = source, 0.0, False
             elif segment.url in pending:
-                owner, data, elapsed = pending.pop(segment.url).result()
+                fut = pending.pop(segment.url)
+                if not fut.done() and not list(self.alternates(segment)) and self.backup_ready():
+                    hedge = max(self.HEDGE_MIN, min(self.HEDGE_MAX, segment.duration * .6))
+                    done, _ = concurrent.futures.wait([fut], timeout=hedge)
+                    if fut not in done:
+                        spec_fut = self.hedge_pool.submit(self._speculative_backup)
+                        done, _ = concurrent.futures.wait(
+                            [fut, spec_fut], timeout=timeout,
+                            return_when=concurrent.futures.FIRST_COMPLETED)
+                        if spec_fut in done and spec_fut.result() is not None and not fut.done():
+                            backup_idx, b_seg, b_disc, b_data = spec_fut.result()
+                            fut.cancel()
+                            for rem_seg, _ in batch[index + 1:]:
+                                r_fut = pending.pop(rem_seg.url, None)
+                                if r_fut is not None: r_fut.cancel()
+                            if self.active == 0: self.sources[0]['up'] = None
+                            self.active = backup_idx; self.switches += 1; self.sources[backup_idx]['pace'] = []
+                            self._commit_segment(backup_idx, self.sources[backup_idx], b_seg, b_disc, b_data)
+                            return True
+                        spec_fut.cancel()
+                owner, data, elapsed = fut.result()
                 used_candidates = True
             else:
-                owner, data, elapsed = self._fetch_segment(source, segment, timeout)
+                if not list(self.alternates(segment)) and self.backup_ready():
+                    fut = self.loader.submit(self._fetch_segment, source, segment, timeout)
+                    hedge = max(self.HEDGE_MIN, min(self.HEDGE_MAX, segment.duration * .6))
+                    done, _ = concurrent.futures.wait([fut], timeout=hedge)
+                    if fut not in done:
+                        spec_fut = self.hedge_pool.submit(self._speculative_backup)
+                        done, _ = concurrent.futures.wait(
+                            [fut, spec_fut], timeout=timeout,
+                            return_when=concurrent.futures.FIRST_COMPLETED)
+                        if spec_fut in done and spec_fut.result() is not None and not fut.done():
+                            backup_idx, b_seg, b_disc, b_data = spec_fut.result()
+                            fut.cancel()
+                            for rem_seg, _ in batch[index + 1:]:
+                                r_fut = pending.pop(rem_seg.url, None)
+                                if r_fut is not None: r_fut.cancel()
+                            if self.active == 0: self.sources[0]['up'] = None
+                            self.active = backup_idx; self.switches += 1; self.sources[backup_idx]['pace'] = []
+                            self._commit_segment(backup_idx, self.sources[backup_idx], b_seg, b_disc, b_data)
+                            return True
+                        spec_fut.cancel()
+                    owner, data, elapsed = fut.result()
+                else:
+                    owner, data, elapsed = self._fetch_segment(source, segment, timeout)
                 used_candidates = True
             if used_candidates and owner is source and data is not None:
                 source['pace'] = (source['pace'] + [elapsed / max(.1, segment.duration)])[-2:]
@@ -639,23 +750,7 @@ class Merged:
                     with self.lock: self.timeline.skip(self.active, segment)
                     return True
                 return False
-            key = f'{self.timeline.next_seq}'
-            with self.lock:
-                self.timeline.commit(self.active, segment, discontinuity, key, merge.first_pts(data),
-                                     source['key_url'], source['key_iv'])
-                self.cache[key] = data; self.cache_bytes += len(data)
-                history = self.rewind
-                if history is not None and not history.add(self.timeline.next_seq - 1, key,
-                                                           segment.duration, self.timeline.entries[-1][3], data):
-                    self.rewind = None
-                    history.close()
-                self.failed = {}
-                keep = self.timeline.keys()
-                for old in [k for k in self.cache if k not in keep]:
-                    self.cache_bytes -= len(self.cache.pop(old))
-                while self.cache_bytes > self.CACHE_BYTES and len(self.cache) > 1:
-                    self.cache_bytes -= len(self.cache.pop(next(iter(self.cache))))
-                self.lock.notify_all()
+            self._commit_segment(self.active, source, segment, discontinuity, data)
             if owner is not source:
                 for rem_seg, _ in batch[index + 1:]:
                     fut = pending.pop(rem_seg.url, None)
@@ -665,6 +760,25 @@ class Merged:
                 self.active = self.sources.index(owner); self.switches += 1
                 return True
         return bool(plan)
+
+    def _commit_segment(self, source_index, source, segment, discontinuity, data):
+        key = f'{self.timeline.next_seq}'
+        with self.lock:
+            self.timeline.commit(source_index, segment, discontinuity, key, merge.first_pts(data),
+                                 source['key_url'], source['key_iv'])
+            self.cache[key] = data; self.cache_bytes += len(data)
+            history = self.rewind
+            if history is not None and not history.add(self.timeline.next_seq - 1, key,
+                                                       segment.duration, self.timeline.entries[-1][3], data):
+                self.rewind = None
+                history.close()
+            self.failed = {}
+            keep = self.timeline.keys()
+            for old in [k for k in self.cache if k not in keep]:
+                self.cache_bytes -= len(self.cache.pop(old))
+            while self.cache_bytes > self.CACHE_BYTES and len(self.cache) > 1:
+                self.cache_bytes -= len(self.cache.pop(next(iter(self.cache))))
+            self.lock.notify_all()
 
     def playlist(self):
         self.requested = time.monotonic(); self.start()

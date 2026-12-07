@@ -435,6 +435,58 @@ class MergeTest(unittest.TestCase):
         session.steer()
         self.assertEqual(session.active, 1)
 
+    def test_hedged_fetch_races_mirror_when_primary_hangs(self):
+        server = relay.Relay()
+        self.addCleanup(server.close)
+        def fetch(url, *args, **kwargs):
+            if url.endswith('.m3u8'):
+                return ('\n'.join(['#EXTM3U', '#EXT-X-TARGETDURATION:2', '#EXT-X-MEDIA-SEQUENCE:0'] +
+                                  [f'#EXTINF:2,\nseg-{n:03d}.ts' for n in range(8)]) + '\n').encode()
+            if 'primary' in url:
+                relay.time.sleep(3.0)
+            else:
+                relay.time.sleep(0.05)
+            return ts_with_pts(int(url[-6:-3]) * 180000)
+        session = self.merged(fetch, server)
+        committed = []
+        original = session.timeline.commit
+        session.timeline.commit = lambda i, seg, *a: (committed.append((i, seg.name)), original(i, seg, *a))
+        with patch.object(relay, '_download', side_effect=fetch), \
+                patch.object(relay.Merged, 'HEDGE_MIN', 0.15), \
+                patch.object(relay.Merged, 'HEDGE_MAX', 0.25):
+            started = relay.time.monotonic()
+            session.pump()
+            elapsed = relay.time.monotonic() - started
+        self.assertLess(elapsed, 0.6)
+        self.assertEqual(session.active, 1)
+        self.assertEqual(committed[0][1], 'seg-005.ts')
+
+    def test_speculative_backup_takes_over_mid_hang_for_different_name_backup(self):
+        server = relay.Relay()
+        self.addCleanup(server.close)
+        state = {'hang': False, 'newest': 10}
+        def fetch(url, *args, **kwargs):
+            name = 'a' if 'primary' in url else 'b'
+            if url.endswith('.m3u8'):
+                return ('\n'.join(['#EXTM3U', '#EXT-X-TARGETDURATION:2', '#EXT-X-MEDIA-SEQUENCE:0'] +
+                                  [f'#EXTINF:2,\n{name}{n:03d}.ts' for n in range(state['newest'])]) + '\n').encode()
+            if name == 'a' and state['hang']:
+                relay.time.sleep(3.0)
+            return ts_with_pts(int(url[-6:-3]) * 180000)
+        session = self.merged(fetch, server)
+        with patch.object(relay, '_download', side_effect=fetch), \
+                patch.object(relay.Merged, 'HEDGE_MIN', 0.15), \
+                patch.object(relay.Merged, 'HEDGE_MAX', 0.25):
+            session.pump()
+            state.update(hang=True, newest=11)
+            self.reload(session)
+            started = relay.time.monotonic()
+            session.pump()
+            elapsed = relay.time.monotonic() - started
+        self.assertLess(elapsed, 0.8)
+        self.assertEqual(session.active, 1)
+        self.assertEqual(session.timeline.last.name, 'b010.ts')
+
 class BackupSelectionTest(unittest.TestCase):
     def make_app(self):
         app = nba.App.__new__(nba.App)
