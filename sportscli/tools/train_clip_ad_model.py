@@ -148,6 +148,57 @@ def load_dataset(manifest, every, cache):
     return recordings
 
 
+CLASSES = ('ad', 'arena', 'bench', 'broadcast', 'overlay', 'studio')
+
+
+def _fit_mlp(x_u, l_u, seed=0):
+    import numpy as np
+    import torch
+    import torch.nn as nn
+
+    class_to_idx = {c: i for i, c in enumerate(CLASSES)}
+    y_cls = np.array([class_to_idx[c] for c in l_u], dtype='int64')
+    counts = np.bincount(y_cls, minlength=len(CLASSES)).astype('float32')
+    base_w = np.where(counts > 0, (counts.sum() / np.maximum(counts, 1.0)) ** 0.5, 0.0)
+    class_boost = {'ad': 2.2, 'arena': 1.8, 'bench': 1.1, 'broadcast': 1.3, 'overlay': 1.1, 'studio': 2.5}
+    cls_weights = np.array([base_w[i] * class_boost[c] for i, c in enumerate(CLASSES)], dtype='float32')
+    cls_weights /= cls_weights.mean()
+
+    device = 'mps' if torch.backends.mps.is_available() else 'cpu'
+    xt = torch.from_numpy(x_u).to(device)
+    yt = torch.from_numpy(y_cls).to(device)
+    wt = torch.from_numpy(cls_weights).to(device)
+
+    torch.manual_seed(seed)
+    mlp = nn.Sequential(
+        nn.Linear(x_u.shape[1], 128),
+        nn.LayerNorm(128),
+        nn.GELU(),
+        nn.Dropout(0.35),
+        nn.Linear(128, len(CLASSES)),
+    ).to(device)
+    opt = torch.optim.AdamW(mlp.parameters(), lr=3e-3, weight_decay=2e-2)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=25)
+    loss_fn = nn.CrossEntropyLoss(weight=wt, label_smoothing=0.02)
+    n, batch = len(x_u), 512
+    mlp.train()
+    for _ in range(25):
+        perm = torch.randperm(n, device=device)
+        for i in range(0, n, batch):
+            idx = perm[i:i + batch]
+            opt.zero_grad()
+            loss = loss_fn(mlp(xt[idx]), yt[idx])
+            loss.backward()
+            opt.step()
+        sched.step()
+    mlp.eval()
+    sd = {k: v.detach().cpu().numpy().astype('float32') for k, v in mlp.state_dict().items()}
+    return {'mlp_w1': sd['0.weight'], 'mlp_b1': sd['0.bias'],
+            'mlp_ln_w': sd['1.weight'], 'mlp_ln_b': sd['1.bias'],
+            'mlp_w2': sd['4.weight'], 'mlp_b2': sd['4.bias'],
+            'mlp_keep': np.array([KEEP[c] for c in CLASSES], 'float32')}
+
+
 def fit(recordings):
     import numpy as np
     from sklearn.linear_model import LogisticRegression
@@ -167,19 +218,30 @@ def fit(recordings):
         t = studio_direction()
         ad_w = (ad_w + STUDIO_PRIOR * t).astype('float32')
         ad_b = np.float32(ad_b - STUDIO_PRIOR * float((x[usable][y == 0] @ t).mean()))
-    return {'ad_w': ad_w, 'ad_b': ad_b,
-            'show_w': show.coef_.astype('float32'), 'show_b': show.intercept_.astype('float32'),
-            'keep': np.array([KEEP[c] for c in show.classes_], 'float32')}
+    heads = {'ad_w': ad_w, 'ad_b': ad_b,
+             'show_w': show.coef_.astype('float32'), 'show_b': show.intercept_.astype('float32'),
+             'keep': np.array([KEEP[c] for c in show.classes_], 'float32')}
+    heads.update(_fit_mlp(x[usable], labels[usable]))
+    return heads
 
 
 def scores(heads, features):
-    """The keep-sound score the exported model computes: the lower of the two heads."""
+    """The keep-sound score the exported model computes: average of linear and MLP heads."""
     import numpy as np
     ad = 1 / (1 + np.exp(-(features @ heads['ad_w'] + heads['ad_b'])))
     z = features @ heads['show_w'].T + heads['show_b']
     p = np.exp(z - z.max(1, keepdims=True)); p /= p.sum(1, keepdims=True)
-    if p.shape[1] == 1: p = np.ones_like(p)  # a single fitted class carries no show information
-    return np.minimum(ad, (p * heads['keep']).sum(1)).tolist()
+    if p.shape[1] == 1: p = np.ones_like(p)
+    lin = np.minimum(ad, (p * heads['keep']).sum(1))
+    h = features @ heads['mlp_w1'].T + heads['mlp_b1']
+    mean = h.mean(axis=-1, keepdims=True)
+    var = h.var(axis=-1, keepdims=True)
+    h = (h - mean) / np.sqrt(var + 1e-5) * heads['mlp_ln_w'] + heads['mlp_ln_b']
+    h = 0.5 * h * (1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (h + 0.044715 * h ** 3)))
+    mz = h @ heads['mlp_w2'].T + heads['mlp_b2']
+    mp = np.exp(mz - mz.max(1, keepdims=True)); mp /= mp.sum(1, keepdims=True)
+    mlp = (mp * heads['mlp_keep']).sum(1)
+    return (0.5 * lin + 0.5 * mlp).tolist()
 
 
 def export(heads, output):
@@ -200,7 +262,12 @@ def export(heads, output):
             f = f / f.norm(dim=-1, keepdim=True)
             ad = torch.sigmoid(f @ self.ad_w + self.ad_b)
             show = (torch.softmax(f @ self.show_w.T + self.show_b, dim=-1) * self.keep).sum(-1)
-            return torch.minimum(ad, show).reshape(-1, 1)
+            lin = torch.minimum(ad, show)
+            h = torch.nn.functional.linear(f, self.mlp_w1, self.mlp_b1)
+            h = torch.nn.functional.layer_norm(h, (h.shape[-1],), self.mlp_ln_w, self.mlp_ln_b)
+            h = torch.nn.functional.gelu(h)
+            mlp = (torch.softmax(torch.nn.functional.linear(h, self.mlp_w2, self.mlp_b2), dim=-1) * self.mlp_keep).sum(-1)
+            return (0.5 * lin + 0.5 * mlp).reshape(-1, 1)
 
     model = Detector().eval()
     sample = (torch.rand(1, SIZE, SIZE, 3) * 255,)
