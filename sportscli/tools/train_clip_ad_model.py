@@ -38,6 +38,7 @@ STUDIO_PROMPTS = (
     'a studio host standing in front of a video wall',
 )
 STUDIO_PRIOR = 18.0
+STUDIO_MLP_PRIOR = 25.0
 _STUDIO_VECTOR = None
 
 
@@ -214,13 +215,16 @@ def fit(recordings):
     show = LogisticRegression(max_iter=3000, class_weight='balanced').fit(x[usable], labels[usable])
     ad_w = ad.coef_[0].astype('float32')
     ad_b = np.float32(ad.intercept_[0])
+    studio_t = studio_direction()
+    studio_ref = float((x[usable][y == 0] @ studio_t).mean())
     if STUDIO_PRIOR:
-        t = studio_direction()
-        ad_w = (ad_w + STUDIO_PRIOR * t).astype('float32')
-        ad_b = np.float32(ad_b - STUDIO_PRIOR * float((x[usable][y == 0] @ t).mean()))
+        ad_w = (ad_w + STUDIO_PRIOR * studio_t).astype('float32')
+        ad_b = np.float32(ad_b - STUDIO_PRIOR * studio_ref)
     heads = {'ad_w': ad_w, 'ad_b': ad_b,
              'show_w': show.coef_.astype('float32'), 'show_b': show.intercept_.astype('float32'),
-             'keep': np.array([KEEP[c] for c in show.classes_], 'float32')}
+             'keep': np.array([KEEP[c] for c in show.classes_], 'float32'),
+             'studio_t': (STUDIO_MLP_PRIOR * studio_t).astype('float32'),
+             'studio_b': np.float32(-STUDIO_MLP_PRIOR * studio_ref)}
     heads.update(_fit_mlp(x[usable], labels[usable]))
     return heads
 
@@ -239,6 +243,7 @@ def scores(heads, features):
     h = (h - mean) / np.sqrt(var + 1e-5) * heads['mlp_ln_w'] + heads['mlp_ln_b']
     h = 0.5 * h * (1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (h + 0.044715 * h ** 3)))
     mz = h @ heads['mlp_w2'].T + heads['mlp_b2']
+    mz[:, CLASSES.index('studio')] += features @ heads['studio_t'] + heads['studio_b']
     mp = np.exp(mz - mz.max(1, keepdims=True)); mp /= mp.sum(1, keepdims=True)
     mlp = (mp * heads['mlp_keep']).sum(1)
     return (0.5 * lin + 0.5 * mlp).tolist()
@@ -266,7 +271,11 @@ def export(heads, output):
             h = torch.nn.functional.linear(f, self.mlp_w1, self.mlp_b1)
             h = torch.nn.functional.layer_norm(h, (h.shape[-1],), self.mlp_ln_w, self.mlp_ln_b)
             h = torch.nn.functional.gelu(h)
-            mlp = (torch.softmax(torch.nn.functional.linear(h, self.mlp_w2, self.mlp_b2), dim=-1) * self.mlp_keep).sum(-1)
+            mz = torch.nn.functional.linear(h, self.mlp_w2, self.mlp_b2)
+            studio_boost = (f @ self.studio_t + self.studio_b).unsqueeze(-1)
+            mask = torch.tensor([0.0, 0.0, 0.0, 0.0, 0.0, 1.0], device=mz.device, dtype=mz.dtype)
+            mz = mz + studio_boost * mask
+            mlp = (torch.softmax(mz, dim=-1) * self.mlp_keep).sum(-1)
             return (0.5 * lin + 0.5 * mlp).reshape(-1, 1)
 
     model = Detector().eval()
