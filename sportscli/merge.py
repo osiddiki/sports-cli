@@ -184,7 +184,7 @@ def realign(segments, position, measured, expected, tolerance=.5):
 class Timeline:
     """Output segments the relay has already downloaded, across source switches."""
 
-    def __init__(self, window=6, keep=24, start=3):
+    def __init__(self, window=8, keep=24, start=3):
         self.window, self.keep, self.start = window, keep, start
         self.entries = []          # (output sequence, key, duration, discontinuity)
         self.next_seq = 0

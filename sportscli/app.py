@@ -881,7 +881,7 @@ def ntv_feeds(game):
 # Retry a failed HLS segment instead of skipping it, and refill a little more
 # after an underrun so one slow segment does not cause repeated stutters.
 HLS_OPTIONS = 'allowed_extensions=ALL,allowed_segment_extensions=ALL,extension_picky=0,seg_max_retry=3'
-STALL_OPTIONS = ('cache-pause-wait=2', 'network-timeout=20')
+STALL_OPTIONS = ('cache-pause-wait=4', 'network-timeout=20')
 BACK_BUFFER_SIZE = '128MiB'
 
 

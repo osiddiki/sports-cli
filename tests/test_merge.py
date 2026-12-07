@@ -401,6 +401,40 @@ class MergeTest(unittest.TestCase):
             self.assertEqual((session.active, session.timeline.last.name), (0, 'a013.ts'))
             self.assertIsNone(session.sources[0]['lagging'])
 
+    def test_pump_prefetches_planned_segments_in_parallel_and_commits_in_order(self):
+        server = relay.Relay()
+        self.addCleanup(server.close)
+        def fetch(url, *args, **kwargs):
+            if url.endswith('.m3u8'):
+                return ('\n'.join(['#EXTM3U', '#EXT-X-TARGETDURATION:2', '#EXT-X-MEDIA-SEQUENCE:0'] +
+                                  [f'#EXTINF:2,\nseg-{n:03d}.ts' for n in range(8)]) + '\n').encode()
+            relay.time.sleep(0.25)
+            return ts_with_pts(int(url[-6:-3]) * 180000)
+        session = self.merged(fetch, server)
+        committed = []
+        original = session.timeline.commit
+        session.timeline.commit = lambda i, seg, *a: (committed.append(seg.name), original(i, seg, *a))
+        with patch.object(relay, '_download', side_effect=fetch):
+            started = relay.time.monotonic()
+            session.pump()
+            elapsed = relay.time.monotonic() - started
+        self.assertLess(elapsed, 0.55)
+        self.assertEqual(committed, ['seg-005.ts', 'seg-006.ts', 'seg-007.ts'])
+
+    def test_steer_switches_preemptively_on_severe_slowdown_or_tight_headroom(self):
+        server = relay.Relay()
+        self.addCleanup(server.close)
+        fetch = self.shared_clock_session(server, {'down': False, 'newest': 10}, backup_offset=0)
+        session = self.merged(fetch, server)
+        session.sources[0]['pace'] = [1.6]
+        session.steer()
+        self.assertEqual(session.active, 1)
+        session.active = 0
+        session.sources[0]['pace'] = [0.95, 0.92]
+        session.sources[1]['lagging'] = None
+        session.steer()
+        self.assertEqual(session.active, 1)
+
 class BackupSelectionTest(unittest.TestCase):
     def make_app(self):
         app = nba.App.__new__(nba.App)

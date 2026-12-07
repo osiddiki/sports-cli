@@ -258,7 +258,7 @@ class Merged:
         self.exact = set()  # sources whose timestamps matched the chosen source's, so switching back is exact
         self.clock_offset = {}  # backup index -> (primary_pts - backup_pts) % (1 << 33) for different encoders
         self.kept = list(range(len(sources)))  # which of the offered sources survived prepare, in order
-        self.loader = concurrent.futures.ThreadPoolExecutor(max_workers=len(sources) + 1)
+        self.loader = concurrent.futures.ThreadPoolExecutor(max_workers=len(sources) + 4)
         self.return_probe = None
         self.rewind = None
 
@@ -504,7 +504,7 @@ class Merged:
         chosen['up'] = (chosen['up'] or now) if self.healthy(0) else None
         if not self.healthy(self.active):
             self.switch('stalled')
-        elif len(source['pace']) == 2 and min(source['pace']) > 1:
+        elif (len(source['pace']) == 2 and min(source['pace']) > .9) or (source['pace'] and source['pace'][-1] > 1.5):
             # Its playlist advances, so it looks healthy, but the player's buffer drains while it downloads.
             self.switch('falling behind')
         elif self.active != 0 and chosen['up'] is not None and now - chosen['up'] >= self.RETURN_AFTER:
@@ -524,7 +524,10 @@ class Merged:
             progressed = self.pump(self.steer())
             target = (self.sources[self.active]['playlist'] or merge.Playlist(4, [], False)).target
             if not progressed:
-                self.stopped.wait(max(.5, min(3, target / 2) - (time.monotonic() - started)))
+                pace = self.sources[self.active]['pace']
+                wait_cap = min(1.5, target / 3) if pace and pace[-1] > .75 else min(3, target / 2)
+                floor = .3 if pace and pace[-1] > .75 else .5
+                self.stopped.wait(max(floor, wait_cap - (time.monotonic() - started)))
 
     def refresh(self):
         """Reload every playlist at once, waiting only for the active one; a hung backup must not hold up playback."""
@@ -577,6 +580,20 @@ class Merged:
         aligned = [(segment, i == 0 or segment.discontinuity) for i, segment in enumerate(segments[best:])]
         return aligned, ({first.url: data} if best == position else {})
 
+    def _fetch_segment(self, source, segment, timeout):
+        """Download one segment from source or its mirrors, returning (owner, data, elapsed)."""
+        owner, started, data = source, time.monotonic(), None
+        candidates = [(source, segment.url), *self.alternates(segment)]
+        for owner, url in candidates:
+            try:
+                # One try on the active source when a mirror or a working backup can take over.
+                attempts = 1 if owner is source and (len(candidates) > 1 or self.backup_ready()) else 2
+                data = _media(self.fetch(url, owner['headers'], timeout, attempts=attempts))
+                break
+            except (OSError, ValueError, urllib.error.URLError):
+                continue
+        return owner, data, time.monotonic() - started
+
     def pump(self, prepared=None):
         source = self.sources[self.active]
         if not source['playlist']: return False
@@ -589,22 +606,30 @@ class Merged:
             plan = self.timeline.plan(self.active, source['playlist'])
             if self.timeline.needs_alignment(self.active, plan):
                 plan, prefetched = self.align(source, segments, plan)
-        for segment, discontinuity in plan[:3]:
+        batch = plan[:3]
+        pending = {}
+        if len(batch) > 1:
+            for segment, _ in batch:
+                if segment.url not in prefetched and segment.url not in pending:
+                    timeout = max(4, min(15, segment.duration * 1.5))
+                    pending[segment.url] = self.loader.submit(self._fetch_segment, source, segment, timeout)
+        for index, (segment, discontinuity) in enumerate(batch):
             timeout = max(4, min(15, segment.duration * 1.5))
             data = prefetched.pop(segment.url, None)
-            owner, started = source, time.monotonic()
-            candidates = [] if data else [(source, segment.url), *self.alternates(segment)]
-            for owner, url in candidates:
-                try:
-                    # One try on the active source when a mirror or a working backup can take over.
-                    attempts = 1 if owner is source and (len(candidates) > 1 or self.backup_ready()) else 2
-                    data = _media(self.fetch(url, owner['headers'], timeout, attempts=attempts))
-                    break
-                except (OSError, ValueError, urllib.error.URLError):
-                    continue
-            if candidates and owner is source and data is not None:
-                source['pace'] = (source['pace'] + [(time.monotonic() - started) / max(.1, segment.duration)])[-2:]
+            if data is not None:
+                owner, elapsed, used_candidates = source, 0.0, False
+            elif segment.url in pending:
+                owner, data, elapsed = pending.pop(segment.url).result()
+                used_candidates = True
+            else:
+                owner, data, elapsed = self._fetch_segment(source, segment, timeout)
+                used_candidates = True
+            if used_candidates and owner is source and data is not None:
+                source['pace'] = (source['pace'] + [elapsed / max(.1, segment.duration)])[-2:]
             if data is None:
+                for rem_seg, _ in batch[index + 1:]:
+                    fut = pending.pop(rem_seg.url, None)
+                    if fut is not None: fut.cancel()
                 source['failures'] += 1
                 if self.switch('segment failed'): return True
                 attempts = self.failed.get(segment.url, 0) + 1
@@ -632,6 +657,9 @@ class Merged:
                     self.cache_bytes -= len(self.cache.pop(next(iter(self.cache))))
                 self.lock.notify_all()
             if owner is not source:
+                for rem_seg, _ in batch[index + 1:]:
+                    fut = pending.pop(rem_seg.url, None)
+                    if fut is not None: fut.cancel()
                 # The active source's playlist still advances but its segments fail; follow the mirror that served this one.
                 if self.active == 0: self.sources[0]['up'] = None
                 self.active = self.sources.index(owner); self.switches += 1
