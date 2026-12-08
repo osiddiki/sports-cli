@@ -26,6 +26,8 @@ import time
 import urllib.error
 import urllib.parse
 from collections import OrderedDict
+from http import HTTPStatus
+from typing import NamedTuple
 
 from . import app, providers, relay, remote, replays, smart_search, tv, webauth
 
@@ -35,6 +37,65 @@ CHANNEL_TTL = 600
 PROXY_LIMIT = 8000
 URI_ATTRIBUTE = re.compile(r'URI="([^"]+)"')
 COMPRESSIBLE_ROUTES = {'api/leagues', 'api/games', 'api/channels', 'api/sources', 'api/replays', 'api/search'}
+PUBLIC = 'public'
+SESSION = 'session'
+
+
+class Route(NamedTuple):
+    method: str
+    path: str
+    access: str
+    kind: str
+
+
+class Api(NamedTuple):
+    name: str
+    access: str
+    handler: object
+
+
+_API = (
+    Api('api/leagues', SESSION, lambda web, query: web.leagues()),
+    Api('api/games', SESSION, lambda web, query: web.game_list(query.get('league', 'nba'), query.get('day'))),
+    Api('api/channels', SESSION, lambda web, query: web.channel_list()),
+    Api('api/replay_leagues', SESSION, lambda web, query: web.replay_leagues()),
+    Api('api/replays', SESSION, lambda web, query: web.replays_list(query.get('league', 'nba'))),
+    Api('api/search', SESSION, lambda web, query: web.search(query.get('q', ''))),
+    Api('api/sources', SESSION, lambda web, query: {'sources': web.listing(query).rows()}),
+    Api('api/play', SESSION, lambda web, query: web.play(query)),
+    Api('api/app/view', SESSION, lambda web, query: web.screen().view()),
+    Api('api/app/key', SESSION, lambda web, query: web.screen().key(query['k'], query.get('text'))),
+    Api('api/app/exit', SESSION, lambda web, query: web.screen().exited(int(query.get('code', 0)))),
+)
+_API_HANDLERS = {api.name: api.handler for api in _API}
+
+
+def password_routes(token):
+    routes = [
+        Route('GET', '/favicon.ico', PUBLIC, 'exact'),
+        Route('GET', '/', PUBLIC, 'exact'),
+        Route('GET', '/login', PUBLIC, 'exact'),
+        Route('POST', '/login', PUBLIC, 'exact'),
+        Route('POST', '/logout', SESSION, 'exact'),
+        Route('GET', f'/{token}', SESSION, 'exact'),
+        Route('GET', f'/{token}/', SESSION, 'exact'),
+        Route('GET', f'/{token}/index.html', SESSION, 'exact'),
+        Route('GET', f'/{token}/manifest.json', SESSION, 'exact'),
+        Route('GET', f'/{token}/p/', SESSION, 'prefix'),
+    ]
+    routes.extend(Route('GET', f'/{token}/{api.name}', api.access, 'exact') for api in _API)
+    return routes
+
+
+def route_access(method, path, token):
+    for route_method, route_path, access, kind in password_routes(token):
+        if method != route_method:
+            continue
+        if kind == 'exact' and path == route_path:
+            return access
+        if kind == 'prefix' and path.startswith(route_path):
+            return access
+    return None
 
 
 class Listing:
@@ -501,27 +562,66 @@ def start(config, host='0.0.0.0', port=PORT):
             origins = self.headers.get_all('Origin') or []
             return len(origins) == 1 and origins[0] == 'https://' + (self.headers.get('Host') or '!')
 
-        def do_POST(self):
-            self.extra = []
-            try: path = urllib.parse.urlsplit(self.path).path
-            except ValueError: path = ''
-            if not auth.enabled:
+        def handle_one_request(self):
+            try:
+                self.raw_requestline = self.rfile.readline(65537)
+                if len(self.raw_requestline) > 65536:
+                    self.requestline = ''
+                    self.request_version = ''
+                    self.command = ''
+                    self.send_error(HTTPStatus.REQUEST_URI_TOO_LONG)
+                    return
+                if not self.raw_requestline:
+                    self.close_connection = True
+                    return
+                if not self.parse_request():
+                    return
+                self.dispatch()
+                self.wfile.flush()
+            except (TimeoutError, socket.timeout) as exc:
+                self.log_error('Request timed out: %r', exc)
                 self.close_connection = True
-                return self.reply(404, b'Not found', 'text/plain')
-            if not auth.enabled or not self.secure_transport():
+
+        def dispatch(self):
+            self.extra = []
+            method = self.command
+            try:
+                parts = urllib.parse.urlsplit(self.path)
+                path, bad_target = parts.path, False
+            except ValueError:
+                parts, path, bad_target = None, '', True
+            if auth.enabled and not self.secure_transport():
                 self.close_connection = True
                 return self.reply(400, b'Open this page through its https link.', 'text/plain')
-            if path not in ('/login', '/logout') or not self.same_origin():
+            if bad_target:
                 self.close_connection = True
-                return self.reply(403 if path in ('/login', '/logout') else 404, b'Forbidden', 'text/plain')
+                if method == 'POST': return self.reply(404, b'Not found', 'text/plain')
+                return self.reply(400, b'Bad request', 'text/plain')
+            if not auth.enabled and method == 'POST':
+                self.close_connection = True
+                return self.reply(404, b'Not found', 'text/plain')
+            access = route_access(method, path, token)
+            if not auth.enabled and path in ('/', '/login', '/logout'):
+                access = None
+            if auth.enabled and method == 'POST':
+                if access is None or not self.same_origin():
+                    self.close_connection = True
+                    denied = access is not None
+                    return self.reply(403 if denied else 404, b'Forbidden' if denied else b'Not found', 'text/plain')
+            if auth.enabled and access == SESSION and not self.authenticate():
+                if method == 'GET': return self.redirect('/login')
+                return self.reply(403, b'Forbidden', 'text/plain')
+            if access is None:
+                if auth.enabled and method == 'GET' and not self.authenticate():
+                    return self.redirect('/login')
+                if method not in ('GET', 'POST'):
+                    return self.send_error(501, "Unsupported method (%r)" % method)
+                return self.reply(404, b'Not found', 'text/plain')
+            self.serve(method, parts)
+
+        def serve_login(self):
             form = self.read_form()
             if form is None: return
-            if path == '/logout':
-                if not self.authenticate() or not webauth.same(form.get('csrf', ''), auth.csrf_for(self.session)):
-                    return self.reply(403, b'Forbidden', 'text/plain')
-                auth.end_session(self.session)
-                self.extra.append(self.cookie(webauth.SESSION_COOKIE, '', 0))
-                return self.redirect('/login')
             expected = self.cookies().get(webauth.CSRF_COOKIE, '')
             if not expected or not webauth.same(form.get('csrf', ''), expected):
                 return self.reply(403, b'Forbidden', 'text/plain')
@@ -533,6 +633,15 @@ def start(config, host='0.0.0.0', port=PORT):
             self.extra.append(self.cookie(webauth.SESSION_COOKIE, detail, webauth.SESSION_SECONDS))
             self.extra.append(self.cookie(webauth.CSRF_COOKIE, '', 0))
             self.redirect(f'/{token}/')
+
+        def serve_logout(self):
+            form = self.read_form()
+            if form is None: return
+            if not webauth.same(form.get('csrf', ''), auth.csrf_for(self.session)):
+                return self.reply(403, b'Forbidden', 'text/plain')
+            auth.end_session(self.session)
+            self.extra.append(self.cookie(webauth.SESSION_COOKIE, '', 0))
+            self.redirect('/login')
 
         def reply(self, status, body, kind, *, compress=False):
             encoding = None
@@ -558,24 +667,19 @@ def start(config, host='0.0.0.0', port=PORT):
                 self.send_header(name, value)
             self.end_headers(); self.wfile.write(body)
 
-        def do_GET(self):
-            self.extra = []
-            try: parts = urllib.parse.urlsplit(self.path)
-            except ValueError:
-                self.close_connection = True
-                return self.reply(400, b'Bad request', 'text/plain')
-            prefix = f'/{token}/'
-            if parts.path == '/favicon.ico':
+        def serve(self, method, parts):
+            path, prefix = parts.path, f'/{token}/'
+            if method == 'POST' and path == '/logout':
+                return self.serve_logout()
+            if method == 'POST' and path == '/login':
+                return self.serve_login()
+            if method == 'POST':
+                return self.reply(404, b'Not found', 'text/plain')
+            if path == '/favicon.ico':
                 return self.reply(204, b'', 'image/x-icon')
-            if auth.enabled:
-                if not self.secure_transport():
-                    self.close_connection = True
-                    return self.reply(400, b'Open this page through its https link.', 'text/plain')
-                signed_in = self.authenticate()
-                if parts.path in ('/', '/login'):
-                    return self.redirect(prefix) if signed_in else self.login_page()
-                if not signed_in: return self.redirect('/login')
-            if parts.path == f'/{token}':
+            if path in ('/', '/login'):
+                return self.redirect(prefix) if self.authenticate() else self.login_page()
+            if path == f'/{token}':
                 location = prefix + ('?' + parts.query if parts.query else '')
                 self.send_response(308)
                 self.send_header('Location', location)
@@ -584,9 +688,11 @@ def start(config, host='0.0.0.0', port=PORT):
                 self.send_header('Content-Length', '0')
                 self.end_headers()
                 return
-            if not parts.path.startswith(prefix):
-                return self.reply(404, b'Not found', 'text/plain')
-            path, query = parts.path[len(prefix):], dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
+            self.serve_app(parts, prefix)
+
+        def serve_app(self, parts, prefix):
+            path = parts.path[len(prefix):]
+            query = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
             try:
                 if path in ('', 'index.html'):
                     page = PAGE
@@ -597,22 +703,12 @@ def start(config, host='0.0.0.0', port=PORT):
                 if path.startswith('p/'):
                     body, kind = web.proxy(path[2:].split('.')[0])
                     return self.reply(200, body, kind)
-                routes = {'api/leagues': lambda: web.leagues(),
-                          'api/games': lambda: web.game_list(query.get('league', 'nba'), query.get('day')),
-                          'api/channels': web.channel_list,
-                          'api/replay_leagues': web.replay_leagues,
-                          'api/replays': lambda: web.replays_list(query.get('league', 'nba')),
-                          'api/search': lambda: web.search(query.get('q', '')),
-                          'api/sources': lambda: {'sources': web.listing(query).rows()},
-                          'api/play': lambda: web.play(query),
-                          'api/app/view': lambda: web.screen().view(),
-                          'api/app/key': lambda: web.screen().key(query['k'], query.get('text')),
-                          'api/app/exit': lambda: web.screen().exited(int(query.get('code', 0)))}
-                if path not in routes: return self.reply(404, b'Not found', 'text/plain')
-                self.reply(200, json.dumps(routes[path]()).encode(), 'application/json', compress=path in COMPRESSIBLE_ROUTES)
+                handler = _API_HANDLERS.get(path)
+                if handler is None: return self.reply(404, b'Not found', 'text/plain')
+                self.reply(200, json.dumps(handler(web, query)).encode(), 'application/json', compress=path in COMPRESSIBLE_ROUTES)
             except (BrokenPipeError, ConnectionResetError):
                 pass
-            except Exception as exc:  # noqa: BLE001 - report every failure to the page
+            except Exception as exc:
                 try: self.reply(502, json.dumps({'error': str(exc) or type(exc).__name__}).encode(), 'application/json')
                 except (BrokenPipeError, ConnectionResetError): pass
 
