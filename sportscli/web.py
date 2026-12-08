@@ -116,12 +116,12 @@ class Web:
         out = []
         with self.lock:
             for game in grouped:
-                rid = hashlib.sha256(f'{league}:{game.title}:{game.day}'.encode()).hexdigest()[:16]
+                rid = hashlib.sha256(json.dumps(game.identity).encode()).hexdigest()[:16]
                 self.replay_games[rid] = game
                 self.replay_games.move_to_end(rid)
                 while len(self.replay_games) > 250:
                     self.replay_games.popitem(last=False)
-                out.append({'id': rid, 'title': game.title, 'day': replays.day_heading(game.day),
+                out.append({'id': rid, 'title': game.title, 'day': replays.day_heading(game.date),
                             'count': len(replays.listings_of(game))})
         return out
 

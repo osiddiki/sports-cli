@@ -114,17 +114,20 @@ def sportsbite_entries(game, title_matches):
     days = data.get('days', []) if isinstance(data, dict) else []
     entries, seen = [], set()
     for day in days if isinstance(days, list) else []:
-        for event in day.get('events', []) if isinstance(day, dict) else []:
+        events = day.get('events') if isinstance(day, dict) else None
+        for event in events if isinstance(events, list) else []:
             if not isinstance(event, dict): continue
             try:
                 start = dt.datetime.fromisoformat(str(event.get('start', '')).replace('Z', '+00:00'))
             except ValueError:
                 continue
-            if abs((start - game.start).total_seconds()) > 6 * 3600: continue
+            # A timestamp without a zone is not safe to match to an ESPN kickoff.
+            if start.utcoffset() is None or abs((start - game.start).total_seconds()) > 6 * 3600: continue
             # A finished match keeps listing its mirrors for a while, and they no longer play.
             if event.get('is_finished') and not event.get('is_live'): continue
             if not title_matches(str(event.get('title', '')), game): continue
-            for stream in event.get('streams', []) or []:
+            streams = event.get('streams')
+            for stream in streams if isinstance(streams, list) else []:
                 if not isinstance(stream, dict): continue
                 url = sportsbite_stream_url(stream.get('manifest_url', ''))
                 if not url or url in seen: continue
@@ -229,7 +232,13 @@ def roxie_entries(game, title_matches, *, max_domains=2):
     if not section: return []
     page, _ = fetch_html(f'{ROXIE}/{section}', timeout=8)
     links = re.findall(r'<a\s+href="(/[a-z]+-streams-\d+)"[^>]*>\s*([^<]+?)\s*</a>', page)
-    path = next((href for href, title in links if title_matches(html.unescape(title), game)), None)
+    matching = [href for href, title in links if title_matches(html.unescape(title), game)]
+    if section == 'soccer':
+        # The shared soccer listing can assign one path to two different matches.
+        # Never offer that path as a source for either match.
+        conflicting = {href for href, title in links if not title_matches(html.unescape(title), game)}
+        matching = [href for href in matching if href not in conflicting]
+    path = next(iter(matching), None)
     if not path: return []
     event, _ = fetch_html(ROXIE+path, ROXIE+'/', timeout=8)
     streams = re.findall(r'getRandomStream\(\s*\'([\w.-]+\.m3u8)\'(?:\s*,\s*\'(\w+)\')?\s*\)\)"[^>]*>\s*([^<]*?)\s*</button>', event)

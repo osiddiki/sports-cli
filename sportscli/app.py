@@ -202,6 +202,14 @@ def safe_url(url):
         return False
 
 
+# Provider titles sometimes use a local-language city or the club's common short name.
+_SOCCER_PROVIDER_ALIASES = {
+    'as roma': ('roma',),
+    'bayern munich': ('bayern munchen',),
+    'slavia prague': ('slavia praha',),
+}
+
+
 def title_matches(title, game):
     def normalize(value):
         text = unicodedata.normalize('NFKD', str(value).casefold())
@@ -218,6 +226,7 @@ def title_matches(title, game):
             if game.category == 'soccer':
                 # ESPN sometimes includes FC/CF while a directory leaves it out.
                 variants.append(re.sub(r'\b(?:fc|cf)\b', '', name).strip())
+                variants.extend(_SOCCER_PROVIDER_ALIASES.get(name, ()))
             for variant in variants:
                 variant = ' '.join(variant.split())
                 if len(variant) >= 3:
@@ -495,7 +504,7 @@ def tonight_games(stop=None):
 
 @dataclass(frozen=True)
 class GameLine:
-    """A game as Home draws it, in the terminal and in the window."""
+    """A game as the terminal and window draw it, with an optional Home mark."""
     mark: str
     live: bool
     when: str
@@ -504,7 +513,7 @@ class GameLine:
 
     @classmethod
     def of(cls, game):
-        return cls(MARKS[game.league], game.state == 'live', game.start.astimezone().strftime('%I:%M %p').lstrip('0'),
+        return cls(MARKS.get(game.league, ''), game.state == 'live', game.start.astimezone().strftime('%I:%M %p').lstrip('0'),
                    game.title, ', '.join(game.broadcasts))
 
 

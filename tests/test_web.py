@@ -595,17 +595,11 @@ class WebFeatureParityTests(unittest.TestCase):
         self.assertEqual(rows[0]['title'], 'Lakers at Celtics')
 
     def test_replays_and_replay_listing_disable_backups(self):
-        import datetime as dt
         w = self.make_web()
-        spec = SimpleNamespace(source='ReplaySite', url='https://example.com')
-        raw_item = SimpleNamespace(source='ReplaySite', title='Lakers vs Celtics', day=dt.date(2026, 12, 5), url='https://example.com/1')
-        grouped_game = SimpleNamespace(title='Lakers vs Celtics', day=dt.date(2026, 12, 5), items=[raw_item])
-        server_obj = SimpleNamespace(label='HD', url='https://example.com/embed/1', referer='https://example.com/')
-        with patch.object(web.replays, 'catalogs', return_value=[spec]), \
-             patch.object(web.replays, 'recent', return_value=[raw_item]), \
-             patch.object(web.replays, 'games', return_value=[grouped_game]), \
-             patch.object(web.replays, 'listings_of', return_value=[raw_item]), \
-             patch.object(web.replays, 'servers', return_value=[server_obj]):
+        raw_item = web.replays.Replay('ReplaySite', 'Lakers vs Celtics - December 5, 2026', 'https://example.com/1')
+        server = web.replays.ReplayServer('HD', 'https://example.com/embed/1', 'https://example.com/')
+        with patch.object(web.replays, 'recent', return_value=[raw_item]), \
+             patch.object(web.replays, 'servers', return_value=[server]):
             rep_list = w.replays_list('nba')
             self.assertEqual(len(rep_list), 1)
             rid = rep_list[0]['id']
