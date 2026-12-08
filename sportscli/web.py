@@ -610,6 +610,7 @@ def start(config, host='0.0.0.0', port=PORT):
                     return self.reply(403 if denied else 404, b'Forbidden' if denied else b'Not found', 'text/plain')
             if auth.enabled and access == SESSION and not self.authenticate():
                 if method == 'GET': return self.redirect('/login')
+                self.close_connection = True
                 return self.reply(403, b'Forbidden', 'text/plain')
             if access is None:
                 if auth.enabled and method == 'GET' and not self.authenticate():
@@ -665,6 +666,7 @@ def start(config, host='0.0.0.0', port=PORT):
             for header in self.extra:
                 name, _, value = header.partition(': ') if header.startswith('Retry-After') else ('Set-Cookie', '', header)
                 self.send_header(name, value)
+            if self.close_connection: self.send_header('Connection', 'close')
             self.end_headers(); self.wfile.write(body)
 
         def serve(self, method, parts):

@@ -1,5 +1,6 @@
 import http.client
 import pathlib
+import socket
 import tempfile
 import threading
 import unittest
@@ -120,3 +121,31 @@ class PasswordGateTests(unittest.TestCase):
         if getattr(web, 'password_routes', None) is not None:
             self.assertEqual(self.fetch('GET', '/favicon.ico', 'https'), 204)
             self.assertEqual(self.fetch('GET', '/login', 'https'), 200)
+
+    def test_a_refused_post_does_not_run_its_body_as_the_next_request(self):
+        smuggled = (
+            f'GET /tok/ HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n'
+            f'X-Forwarded-Proto: https\r\n\r\n'
+        ).encode()
+        head = (
+            f'POST /logout HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n'
+            f'X-Forwarded-Proto: https\r\nOrigin: https://127.0.0.1:{self.port}\r\n'
+            f'Content-Type: application/x-www-form-urlencoded\r\n'
+            f'Content-Length: {len(smuggled)}\r\nConnection: keep-alive\r\n\r\n'
+        ).encode()
+        with socket.create_connection(('127.0.0.1', self.port), timeout=5) as raw:
+            raw.sendall(head + smuggled)
+            raw.settimeout(2)
+            data = b''
+            while True:
+                try:
+                    chunk = raw.recv(4096)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                data += chunk
+        self.assertTrue(data.startswith(b'HTTP/1.1 403'), data.split(b'\r\n', 1)[0])
+        self.assertEqual(data.count(b'HTTP/1.1 '), 1)
+        self.assertNotIn(b'303', data)
+        self.assertIn(b'Connection: close', data)
