@@ -289,3 +289,12 @@ studio text prior on the `studio` logit). On the same 3-fold held-out evaluation
 | Game time muted | 1.08% | 0.70% |
 | Studio muted | 3.70% (37/1000) | 1.10% (11/1000) |
 | Bench muted | 2.56% (44/1721) | 1.74% (30/1721) |
+
+## Backup
+
+The trained model files and the training metadata from the Mac that made them
+(all model versions, labels, scripts, fold assignments, dataset manifests and
+label summaries) are archived in the
+[`ad-models-v7` release](https://github.com/osiddiki/sports-cli/releases/tag/ad-models-v7):
+`ad-models-v7.tar.gz` holds `models/`, and `ad-data-useful-v7.tar.gz` holds the
+rest. The training footage and feature caches themselves are not kept.
