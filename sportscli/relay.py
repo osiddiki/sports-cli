@@ -1,12 +1,15 @@
 """Local, session-scoped HLS relay for players that serve image-wrapped segments."""
 from __future__ import annotations
 import concurrent.futures
+import errno
 import gzip
 import hashlib
 import http.client
 import http.server
 import io
 import json
+import math
+import os
 import secrets
 import sys
 import socket
@@ -43,7 +46,13 @@ class _Pool:
         if self.context is None:
             with self.lock:
                 if self.context is None:
-                    self.context = ssl.create_default_context()
+                    context = ssl.create_default_context()
+                    # http.client sets these on its own default context; some CDNs (StreamFree's
+                    # segment host) answer 403 without the HTTP/1.1 ALPN hint.
+                    context.set_alpn_protocols(['http/1.1'])
+                    if context.post_handshake_auth is not None:
+                        context.post_handshake_auth = True
+                    self.context = context
         return self.context
 
     def _take(self, key):
@@ -134,6 +143,58 @@ def _download(url, referer=None, timeout=15, limit=MAX_SEGMENT, *, headers=None,
     return data
 
 
+def is_resolver_url(url, resolver):
+    if not resolver: return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+        base = urllib.parse.urlsplit(resolver)
+        local_hosts = ('127.0.0.1', 'localhost')
+        return (base.scheme == parts.scheme == 'http' and base.hostname in local_hosts and parts.hostname in local_hosts
+                and parts.username is None and parts.password is None and base.port is not None and parts.port == base.port)
+    except ValueError:
+        return False
+
+
+def fetch_resolver(url, resolver, headers, timeout=20, limit=MAX_SEGMENT, attempts=2):
+    """Read PPV media from the configured loopback helper or a public redirect."""
+    for attempt in range(max(1, attempts)):
+        current = url
+        for _ in range(6):
+            if not is_resolver_url(current, resolver):
+                if providers.public_url(current, any_port=True, require_dns=True):
+                    return _download(current, headers=headers, timeout=timeout, limit=limit, attempts=attempts)
+                raise ValueError('non-public proxy target rejected')
+            parts = urllib.parse.urlsplit(current)
+            target = (parts.path or '/') + ('?' + parts.query if parts.query else '')
+            request_headers = {'User-Agent': UA, 'Accept': '*/*', 'Host': parts.netloc, **(headers or {})}
+            connection = http.client.HTTPConnection('127.0.0.1', parts.port, timeout=timeout)
+            try:
+                connection.request('GET', target, headers=request_headers)
+                response = connection.getresponse()
+                data = response.read(limit + 1)
+                status, location = response.status, response.getheader('Location')
+            except (http.client.HTTPException, OSError) as exc:
+                timed_out = isinstance(exc, (TimeoutError, socket.timeout))
+                if attempt < attempts - 1 and (not timed_out or timeout <= 6):
+                    break
+                raise
+            finally:
+                connection.close()
+            if len(data) > limit:
+                raise ValueError('response too large')
+            if status in (301, 302, 303, 307, 308) and location:
+                current = urllib.parse.urljoin(current, location)
+                continue
+            if status >= 400:
+                if status in (429, 500, 502, 503, 504) and attempt < attempts - 1:
+                    break
+                raise ValueError(f'helper returned HTTP {status}')
+            return data
+        else:
+            raise ValueError('too many redirects')
+        time.sleep(.2 * (attempt + 1))
+
+
 def _limited_gzip(data):
     with gzip.GzipFile(fileobj=io.BytesIO(data)) as g:
         out = g.read(MAX_SEGMENT + 1)
@@ -200,10 +261,18 @@ def unwrap_segment(data):
             else:
                 for i in range(0, len(row), 4): rgb.extend(row[i:i+3])
             prev = row
-        if not rgb.startswith(b'TIKTIKPX') or len(rgb) < 12: raise ValueError('PNG has no transport stream')
-        n = struct.unpack_from('>I', rgb, 8)[0]
-        if n < 1 or n > len(rgb)-12: raise ValueError('invalid image payload length')
-        data = _limited_gzip(bytes(rgb[12:12+n]))
+        if not rgb.startswith(b'TIKTIKPX') or len(rgb) < 12:
+            # Pitsport's player stores transport packets in a KWP1 container inside the pixels.
+            if rgb.startswith(b'KWP1') and len(rgb) >= 8:
+                n = struct.unpack_from('>I', rgb, 4)[0]
+                if n < 1 or n > len(rgb) - 8: raise ValueError('invalid image payload length')
+                data = bytes(rgb[8:8+n])
+            else:
+                raise ValueError('PNG has no transport stream')
+        else:
+            n = struct.unpack_from('>I', rgb, 8)[0]
+            if n < 1 or n > len(rgb)-12: raise ValueError('invalid image payload length')
+            data = _limited_gzip(bytes(rgb[12:12+n]))
     else:
         i = data.find(b'TIKTIKRAW')
         if i >= 0: data = data[i+9:]
@@ -217,7 +286,11 @@ def unwrap_segment(data):
 
 def _media(data):
     """Unwrap image-wrapped transport streams; pass other media through unchanged."""
-    if data[:1] == b'\x47': return data
+    if data[:1] == b'\x47':
+        if len(data) < 188 or (len(data) >= 376 and data[188] != 0x47):
+            raise ValueError('invalid or truncated transport stream')
+        tail = len(data) % 188
+        return data[:-tail] if tail else data
     if data.lstrip()[:1] == b'<': raise ValueError('received a web page instead of media')
     try: return unwrap_segment(data)
     except ValueError:
@@ -235,12 +308,15 @@ class Merged:
     LAG_MEMORY = 300   # seconds a source left for being too slow is not switched back to for speed
     HEDGE_MIN = 1.0    # minimum wait before racing a mirror or backup on a slow segment
     HEDGE_MAX = 2.5    # maximum wait before racing a mirror on a slow segment
+    CROSS_HEDGE_SCALE = 0.95  # fraction of segment duration before racing a different-encoder backup
 
-    def __init__(self, relay, sid, sources, heights=None):
+    def __init__(self, relay, sid, sources, heights=None, max_sources=2):
         self.relay, self.sid = relay, sid
+        self.max_sources = max(2, int(max_sources))
         heights = list(heights) if heights is not None else [None] * len(sources)
         # Each source: page URL, headers, resolved media playlist URL, last playlist, health.
         self.sources = [{'url':url, 'headers':headers or {}, 'media':None, 'playlist':None,
+                         'resolver':is_resolver_url(url, relay.resolver),
                          'height':heights[i] if i < len(heights) and heights[i] else None, 'variants':None,
                          'advanced':time.monotonic(), 'newest':None, 'failures':0,
                          'pace':[], 'lagging':None, 'up':None, 'checked':None,
@@ -259,24 +335,28 @@ class Merged:
         self.loads = {}  # source index -> pending playlist load
         self.exact = set()  # sources whose timestamps matched the chosen source's, so switching back is exact
         self.clock_offset = {}  # backup index -> (primary_pts - backup_pts) % (1 << 33) for different encoders
+        self.output_end_pts = None  # continuous 33-bit output PTS end for seamless cross-encoder rebasing
+        self.rebase_offset = {}  # source index -> 33-bit PTS/DTS/PCR delta applied to segments from that source
         self.kept = list(range(len(sources)))  # which of the offered sources survived prepare, in order
-        self.loader = concurrent.futures.ThreadPoolExecutor(max_workers=len(sources) + 4)
-        self.hedge_pool = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+        self.loader = concurrent.futures.ThreadPoolExecutor(max_workers=max(8, len(sources) * 3))
+        self.hedge_pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(6, len(sources) * 2))
         self.return_probe = None
         self.rewind = None
 
-    def fetch(self, url, headers, timeout, limit=MAX_SEGMENT, attempts=2):
+    def fetch(self, source, url, timeout, limit=MAX_SEGMENT, attempts=2):
         if url.startswith(self.relay.base + '/'):
             # Wrapped and tokenized sources already live in this relay.
             return self.relay.get(url[len(self.relay.base):])[0]
-        return _download(url, headers=headers, timeout=timeout, limit=limit, attempts=attempts)
+        if source['resolver'] and is_resolver_url(url, self.relay.resolver):
+            return fetch_resolver(url, self.relay.resolver, source['headers'], timeout, limit, attempts=attempts)
+        return _download(url, headers=source['headers'], timeout=timeout, limit=limit, attempts=attempts)
 
     def load(self, index):
         source = self.sources[index]
         timeout = 6 if source['playlist'] is None else max(3, min(8, source['playlist'].target))
         for _ in range(2):
             url = source['media'] or source['url']
-            text = self.fetch(url, source['headers'], timeout, limit=1_000_000).decode('utf8', 'replace')
+            text = self.fetch(source, url, timeout, limit=1_000_000).decode('utf8', 'replace')
             variants = merge.parse_variants(text, url)
             if variants is None:
                 source['media'] = url
@@ -289,7 +369,18 @@ class Merged:
             source['media'] = variant
         else:
             raise merge.Unsupported('nested master playlists')
-        if playlist.endlist: raise merge.Unsupported('not a live playlist')
+        if playlist.endlist or not playlist.segments:
+            raise merge.Unsupported('not a live playlist with segments')
+        target = self.timeline.target
+        if target is not None and any(segment.duration > max(target + 2.0, target * 1.5) for segment in playlist.segments):
+            raise merge.Unsupported('segment exceeds the relay target duration')
+        if source['resolver']:
+            for segment in playlist.segments:
+                parts = urllib.parse.urlsplit(segment.url)
+                if parts.path == '/api/hls' and is_resolver_url(segment.url, self.relay.resolver):
+                    wrapped = urllib.parse.parse_qs(parts.query).get('url', [''])[0]
+                    name = urllib.parse.urlsplit(wrapped).path.rsplit('/', 1)[-1]
+                    if name: segment.name = name
         newest = playlist.segments[-1].seq if playlist.segments else None
         if newest != source['newest']: source['advanced'] = time.monotonic(); source['newest'] = newest
         source['playlist'] = playlist; source['failures'] = 0; source['checked'] = time.monotonic()
@@ -315,12 +406,15 @@ class Merged:
         if not target: return None
         if source[kind + '_source'] == target: return source[kind + '_url']
         referer = source['headers'].get('Referer')
-        try: _download(target, referer, timeout=10, limit=8 * 1024 * 1024)
+        resolver = source['resolver'] and is_resolver_url(target, self.relay.resolver)
+        try:
+            if resolver: fetch_resolver(target, self.relay.resolver, source['headers'], timeout=10, limit=8 * 1024 * 1024)
+            else: _download(target, referer, timeout=10, limit=8 * 1024 * 1024)
         except (OSError, ValueError, urllib.error.URLError):
             source[kind + '_source'], source[kind + '_url'] = None, None
             return None
         source[kind + '_source'] = target
-        source[kind + '_url'] = self.relay.base + route + self.relay.keep(self.sid, target, referer)
+        source[kind + '_url'] = self.relay.base + route + self.relay.keep(self.sid, target, referer, resolver=resolver)
         return source[kind + '_url']
 
     def healthy(self, index):
@@ -356,9 +450,28 @@ class Merged:
                         source['media'] = variant
                         if height: source['height'] = height
                         if not self._try_load(index): usable.remove(index)
-        if len(usable) > 2: usable = [0, self.best_backup(usable)]
+        if len(usable) > 2:
+            if self.max_sources <= 2:
+                usable = [0, self.best_backup(usable)]
+            else:
+                usable = [0] + self.rank_backups(usable)[:self.max_sources - 1]
         self.sources, self.kept = [self.sources[i] for i in usable], usable
+        playlists = [source['playlist'] for source in self.sources]
+        self.timeline.target = math.ceil(max(max(playlist.target, max(segment.duration for segment in playlist.segments))
+                                             for playlist in playlists))
         return len(self.sources)
+
+    def _compare_backups(self, usable, *, probe_all=False):
+        main = self.sources[0]
+        verdicts = {index: self.shares_timeline(main, self.sources[index]) for index in usable[1:]}
+        settled = None if probe_all else next((index for index in usable[1:] if verdicts[index]), None)
+        unknown = [index for index in usable[1:] if verdicts[index] is None and (settled is None or index < settled)]
+        if unknown:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(unknown) + 1) as pool:
+                clock, *others = pool.map(self.clock, [main] + [self.sources[index] for index in unknown])
+            for index, other in zip(unknown, others):
+                verdicts[index] = None not in (clock, other) and abs(merge.pts_seconds(clock, other)) <= self.SAME_CLOCK
+        return verdicts
 
     def best_backup(self, usable):
         """Of several working backups, the first that lines up with the primary, else the first.
@@ -366,16 +479,13 @@ class Merged:
         Sources from different encoders share no clock or segment names, so switching to them replays
         or skips seconds; one that lines up resumes exactly where the primary stopped. Playlists settle
         most pairs for free; the rest need a segment each, downloaded together, the primary's once."""
-        main = self.sources[0]
-        verdicts = {index: self.shares_timeline(main, self.sources[index]) for index in usable[1:]}
-        settled = next((index for index in usable[1:] if verdicts[index]), None)
-        unknown = [index for index in usable[1:] if verdicts[index] is None and (settled is None or index < settled)]
-        if unknown:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(unknown) + 1) as pool:
-                clock, *others = pool.map(self.clock, [main] + [self.sources[index] for index in unknown])
-            for index, other in zip(unknown, others):
-                verdicts[index] = None not in (clock, other) and abs(merge.pts_seconds(clock, other)) <= self.SAME_CLOCK
+        verdicts = self._compare_backups(usable, probe_all=False)
         return next((index for index in usable[1:] if verdicts[index]), usable[1])
+
+    def rank_backups(self, usable):
+        """Order working backups with aligned sources first, preserving priority within each tier."""
+        verdicts = self._compare_backups(usable, probe_all=True)
+        return [i for i in usable[1:] if verdicts[i]] + [i for i in usable[1:] if not verdicts[i]]
 
     @staticmethod
     def shares_timeline(main, other):
@@ -388,7 +498,7 @@ class Merged:
 
     def clock(self, source):
         """The first timestamp of a source's newest segment, or None when it cannot be read."""
-        try: return merge.first_pts(_media(self.fetch(source['playlist'].segments[-1].url, source['headers'], 15)))
+        try: return merge.first_pts(_media(self.fetch(source, source['playlist'].segments[-1].url, 15)))
         except (OSError, ValueError, urllib.error.URLError): return None
 
     def _try_load(self, index):
@@ -413,16 +523,36 @@ class Merged:
         if history is not None:
             history.close()
 
+    def _ranked_candidates(self, now, *, skip_lagged=False):
+        """Healthy non-active source indices ordered by alignment, health, download pace, and height."""
+        active_src = self.sources[self.active]
+        candidates = []
+        for offset in range(1, len(self.sources)):
+            idx = (self.active + offset) % len(self.sources)
+            if not self.healthy(idx):
+                continue
+            lagging = self.lagged(idx, now)
+            if skip_lagged and lagging:
+                continue
+            cand = self.sources[idx]
+            aligned = idx in self.exact or (
+                active_src['playlist'] is not None and cand['playlist'] is not None
+                and self.shares_timeline(active_src, cand) is True
+            )
+            pace = cand['pace'][-1] if cand['pace'] else 0.5
+            key = (lagging, not aligned, cand['failures'], pace, -(cand['height'] or 0), offset)
+            candidates.append((key, idx))
+        candidates.sort(key=lambda item: item[0])
+        return [idx for _, idx in candidates]
+
     def switch(self, reason):
         now = time.monotonic()
         if reason == 'falling behind': self.sources[self.active]['lagging'] = now
-        for offset in range(1, len(self.sources)):
-            candidate = (self.active + offset) % len(self.sources)
-            # A slow source still beats a stalled one, but leaving one slow source for another gains nothing.
-            if self.healthy(candidate) and not (reason == 'falling behind' and self.lagged(candidate, now)):
-                if self.active == 0: self.sources[0]['up'] = None
-                self.active = candidate; self.switches += 1; self.sources[candidate]['pace'] = []
-                return True
+        # A slow source still beats a stalled one, but leaving one slow source for another gains nothing.
+        for candidate in self._ranked_candidates(now, skip_lagged=(reason == 'falling behind')):
+            if self.active == 0: self.sources[0]['up'] = None
+            self.active = candidate; self.switches += 1; self.sources[candidate]['pace'] = []
+            return True
         return False
 
     def backup_ready(self):
@@ -440,7 +570,7 @@ class Merged:
         started = time.monotonic()
         timeout = max(1, min(15, segment.duration))
         try:
-            data = _media(self.fetch(segment.url, self.sources[0]['headers'], timeout, attempts=1))
+            data = _media(self.fetch(self.sources[0], segment.url, timeout, attempts=1))
         except (OSError, ValueError, urllib.error.URLError):
             return None
         return data if time.monotonic() - started <= segment.duration / 1.2 else None
@@ -563,7 +693,7 @@ class Merged:
     def align(self, source, segments, plan):
         """Use transport-stream timestamps to resume exactly when both sources share a clock."""
         first = plan[0][0]
-        try: data = _media(self.fetch(first.url, source['headers'], max(4, min(15, first.duration * 1.5))))
+        try: data = _media(self.fetch(source, first.url, max(4, min(15, first.duration * 1.5))))
         except (OSError, ValueError, urllib.error.URLError): return plan, {}
         measured, expected = merge.first_pts(data), self.timeline.end_pts
         source_index = self.sources.index(source)
@@ -590,7 +720,7 @@ class Merged:
 
     def _fetch_one(self, owner, url, timeout, attempts):
         try:
-            return _media(self.fetch(url, owner['headers'], timeout, attempts=attempts))
+            return _media(self.fetch(owner, url, timeout, attempts=attempts))
         except (OSError, ValueError, urllib.error.URLError):
             return None
 
@@ -641,9 +771,7 @@ class Merged:
 
     def _speculative_backup(self):
         """Fetch the next aligned segment from a healthy backup while the active source hangs."""
-        for index in range(len(self.sources)):
-            if index == self.active or not self.healthy(index):
-                continue
+        for index in self._ranked_candidates(time.monotonic()):
             backup = self.sources[index]
             playlist = backup['playlist']
             if not playlist:
@@ -662,6 +790,33 @@ class Merged:
             if data is not None:
                 return index, segment, discontinuity, data
         return None
+
+    def _cancel_remaining(self, batch, index, pending):
+        for rem_seg, _ in batch[index + 1:]:
+            r_fut = pending.pop(rem_seg.url, None)
+            if r_fut is not None:
+                r_fut.cancel()
+
+    def _wait_or_speculate(self, fut, segment, timeout, batch, index, pending):
+        """Wait for a segment fetch; if it stalls past the cross-encoder threshold, race a healthy backup."""
+        if not fut.done() and not list(self.alternates(segment)) and self.backup_ready():
+            hedge = max(self.HEDGE_MIN, min(self.HEDGE_MAX * 2.0, segment.duration * self.CROSS_HEDGE_SCALE))
+            done, _ = concurrent.futures.wait([fut], timeout=hedge)
+            if fut not in done:
+                spec_fut = self.hedge_pool.submit(self._speculative_backup)
+                done, _ = concurrent.futures.wait(
+                    [fut, spec_fut], timeout=timeout,
+                    return_when=concurrent.futures.FIRST_COMPLETED)
+                if spec_fut in done and spec_fut.result() is not None and (not fut.done() or fut.result()[1] is None):
+                    backup_idx, b_seg, b_disc, b_data = spec_fut.result()
+                    fut.cancel()
+                    self._cancel_remaining(batch, index, pending)
+                    if self.active == 0: self.sources[0]['up'] = None
+                    self.active = backup_idx; self.switches += 1; self.sources[backup_idx]['pace'] = []
+                    self._commit_segment(backup_idx, self.sources[backup_idx], b_seg, b_disc, b_data)
+                    return True, None
+                spec_fut.cancel()
+        return False, fut.result()
 
     def pump(self, prepared=None):
         source = self.sources[self.active]
@@ -688,59 +843,23 @@ class Merged:
             if data is not None:
                 owner, elapsed, used_candidates = source, 0.0, False
             elif segment.url in pending:
-                fut = pending.pop(segment.url)
-                if not fut.done() and not list(self.alternates(segment)) and self.backup_ready():
-                    hedge = max(self.HEDGE_MIN, min(self.HEDGE_MAX, segment.duration * .6))
-                    done, _ = concurrent.futures.wait([fut], timeout=hedge)
-                    if fut not in done:
-                        spec_fut = self.hedge_pool.submit(self._speculative_backup)
-                        done, _ = concurrent.futures.wait(
-                            [fut, spec_fut], timeout=timeout,
-                            return_when=concurrent.futures.FIRST_COMPLETED)
-                        if spec_fut in done and spec_fut.result() is not None and not fut.done():
-                            backup_idx, b_seg, b_disc, b_data = spec_fut.result()
-                            fut.cancel()
-                            for rem_seg, _ in batch[index + 1:]:
-                                r_fut = pending.pop(rem_seg.url, None)
-                                if r_fut is not None: r_fut.cancel()
-                            if self.active == 0: self.sources[0]['up'] = None
-                            self.active = backup_idx; self.switches += 1; self.sources[backup_idx]['pace'] = []
-                            self._commit_segment(backup_idx, self.sources[backup_idx], b_seg, b_disc, b_data)
-                            return True
-                        spec_fut.cancel()
-                owner, data, elapsed = fut.result()
+                switched, result = self._wait_or_speculate(pending.pop(segment.url), segment, timeout, batch, index, pending)
+                if switched: return True
+                owner, data, elapsed = result
                 used_candidates = True
             else:
                 if not list(self.alternates(segment)) and self.backup_ready():
                     fut = self.loader.submit(self._fetch_segment, source, segment, timeout)
-                    hedge = max(self.HEDGE_MIN, min(self.HEDGE_MAX, segment.duration * .6))
-                    done, _ = concurrent.futures.wait([fut], timeout=hedge)
-                    if fut not in done:
-                        spec_fut = self.hedge_pool.submit(self._speculative_backup)
-                        done, _ = concurrent.futures.wait(
-                            [fut, spec_fut], timeout=timeout,
-                            return_when=concurrent.futures.FIRST_COMPLETED)
-                        if spec_fut in done and spec_fut.result() is not None and not fut.done():
-                            backup_idx, b_seg, b_disc, b_data = spec_fut.result()
-                            fut.cancel()
-                            for rem_seg, _ in batch[index + 1:]:
-                                r_fut = pending.pop(rem_seg.url, None)
-                                if r_fut is not None: r_fut.cancel()
-                            if self.active == 0: self.sources[0]['up'] = None
-                            self.active = backup_idx; self.switches += 1; self.sources[backup_idx]['pace'] = []
-                            self._commit_segment(backup_idx, self.sources[backup_idx], b_seg, b_disc, b_data)
-                            return True
-                        spec_fut.cancel()
-                    owner, data, elapsed = fut.result()
+                    switched, result = self._wait_or_speculate(fut, segment, timeout, batch, index, pending)
+                    if switched: return True
+                    owner, data, elapsed = result
                 else:
                     owner, data, elapsed = self._fetch_segment(source, segment, timeout)
                 used_candidates = True
             if used_candidates and owner is source and data is not None:
                 source['pace'] = (source['pace'] + [elapsed / max(.1, segment.duration)])[-2:]
             if data is None:
-                for rem_seg, _ in batch[index + 1:]:
-                    fut = pending.pop(rem_seg.url, None)
-                    if fut is not None: fut.cancel()
+                self._cancel_remaining(batch, index, pending)
                 source['failures'] += 1
                 if self.switch('segment failed'): return True
                 attempts = self.failed.get(segment.url, 0) + 1
@@ -750,21 +869,57 @@ class Merged:
                     with self.lock: self.timeline.skip(self.active, segment)
                     return True
                 return False
-            self._commit_segment(self.active, source, segment, discontinuity, data)
             if owner is not source:
-                for rem_seg, _ in batch[index + 1:]:
-                    fut = pending.pop(rem_seg.url, None)
-                    if fut is not None: fut.cancel()
+                owner_idx = self.sources.index(owner)
+                owner_seg = next((s for s in (owner['playlist'].segments if owner['playlist'] else ())
+                                  if s.name == segment.name), segment)
+                self._commit_segment(owner_idx, owner, owner_seg, discontinuity, data)
+                self._cancel_remaining(batch, index, pending)
                 # The active source's playlist still advances but its segments fail; follow the mirror that served this one.
                 if self.active == 0: self.sources[0]['up'] = None
-                self.active = self.sources.index(owner); self.switches += 1
+                self.active = owner_idx; self.switches += 1; owner['pace'] = []
                 return True
+            self._commit_segment(self.active, source, segment, discontinuity, data)
         return bool(plan)
+
+    def _rebase_segment(self, source_index, source, segment, data):
+        """Shift MPEG-TS PTS/DTS/PCR so cross-encoder switches keep a monotonic output timeline."""
+        if source['key_url'] or source['init_url'] or len(data) < 188 or data[0] != 0x47:
+            return data
+        min_ts, max_ts = merge.ts_timestamp_bounds(data)
+        if min_ts is None:
+            return data
+        if self.output_end_pts is None:
+            delta = 0
+        elif source_index == self.timeline.last_source and source_index in self.rebase_offset:
+            delta = self.rebase_offset[source_index]
+            gap = merge.pts_seconds((min_ts + delta) % merge.PTS_MOD, self.output_end_pts)
+            if gap < -0.5 or gap > 2.5:
+                delta = (self.output_end_pts - min_ts) % merge.PTS_MOD
+        elif abs(merge.pts_seconds(min_ts, self.output_end_pts)) <= 1.0:
+            delta = 0
+        else:
+            delta = (self.output_end_pts - min_ts) % merge.PTS_MOD
+        self.rebase_offset[source_index] = delta
+        if delta:
+            data = merge.rebase_ts(data, delta)
+        out_min = (min_ts + delta) % merge.PTS_MOD
+        out_max = (max_ts + delta) % merge.PTS_MOD
+        if out_max == out_min:
+            self.output_end_pts = (out_min + round(segment.duration * 90000)) % merge.PTS_MOD
+        else:
+            self.output_end_pts = (out_max + 3003) % merge.PTS_MOD
+        return data
 
     def _commit_segment(self, source_index, source, segment, discontinuity, data):
         key = f'{self.timeline.next_seq}'
+        raw_pts = merge.first_pts(data)
         with self.lock:
-            self.timeline.commit(source_index, segment, discontinuity, key, merge.first_pts(data),
+            if not source['key_url'] and not source['init_url'] and len(data) >= 188 and data[0] == 0x47:
+                if discontinuity or self.timeline.gap or self.output_end_pts is None:
+                    data = merge.trim_to_keyframe(data)
+                data = self._rebase_segment(source_index, source, segment, data)
+            self.timeline.commit(source_index, segment, discontinuity, key, raw_pts,
                                  source['key_url'], source['key_iv'])
             self.cache[key] = data; self.cache_bytes += len(data)
             history = self.rewind
@@ -812,7 +967,8 @@ class Merged:
 
 
 class Relay:
-    def __init__(self):
+    def __init__(self, *, resolver=None):
+        self.resolver = resolver
         self.sessions = {}; self.resources = {}; self.merged = {}; self.lock = threading.Lock()
         owner = self
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -830,7 +986,14 @@ class Relay:
                         self.send_response(502); self.send_header('Content-Type','text/plain')
                         self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)
                     except (BrokenPipeError, ConnectionResetError): pass
-        self.http = _Server(('127.0.0.1',0),Handler)
+        ports = tuple(map(int, os.environ.get('SPORTS_CLI_RELAY_PORTS', '0').split(',')))
+        for port in ports:
+            try:
+                self.http = _Server(('127.0.0.1', port), Handler)
+                break
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE or port == ports[-1]:
+                    raise
         self.http.daemon_threads = True
         self.base = f'http://127.0.0.1:{self.http.server_port}'
         self.thread = threading.Thread(target=self.http.serve_forever, daemon=True); self.thread.start()
@@ -852,12 +1015,12 @@ class Relay:
                                   'cached_until':0, 'kind':'streamfree', 'initial_playlist':initial_playlist}
         return self.base + '/playlist/' + sid + '.m3u8'
 
-    def keep(self, sid, target, referer):
+    def keep(self, sid, target, referer, *, resolver=False):
         """Remember a remote resource under a session-scoped key and return that key."""
         key = hashlib.sha256((sid+target).encode()).hexdigest()[:32]
         with self.lock:
             if len(self.resources) > 4000: self.resources.clear()
-            self.resources[key] = (target, referer)
+            self.resources[key] = (target, referer, resolver)
         return key
 
     def rewrite_uri(self, tag, route, sid, session, base):
@@ -932,10 +1095,10 @@ class Relay:
             session['cached_until'] = time.monotonic() + 1.5
             return playlist, 'application/vnd.apple.mpegurl'
 
-    def add_merged(self, sources, minimum=2, heights=None):
+    def add_merged(self, sources, minimum=2, heights=None, max_sources=2):
         """Serve live sources as one prefetched playlist; return (url, usable sources) or (None, usable)."""
         sid = secrets.token_urlsafe(18)
-        session = Merged(self, sid, sources, heights=heights)
+        session = Merged(self, sid, sources, heights=heights, max_sources=max_sources)
         usable = session.prepare()
         if usable < max(1, minimum):
             session.stop()
@@ -1025,16 +1188,21 @@ class Relay:
             key = path[len('/segment/'):-3]
             resource = self.resources.get(key)
             if not resource: raise ValueError('unknown segment')
-            return unwrap_segment(_download(*resource)), 'video/mp2t'
+            url, referer, _ = resource
+            return unwrap_segment(_download(url, referer)), 'video/mp2t'
         if path.startswith('/raw/') and path.endswith('.ts'):
             resource = self.resources.get(path[len('/raw/'):-3])
             if not resource: raise ValueError('unknown segment')
-            return _download(*resource), 'video/mp2t'
+            url, referer, _ = resource
+            return _download(url, referer), 'video/mp2t'
         if path.startswith(('/resource/', '/init/')):
             init = path.startswith('/init/')
             resource = self.resources.get(path.split('/', 2)[2])
             if not resource: raise ValueError('unknown resource')
-            return _download(*resource), 'video/mp4' if init else 'application/octet-stream'
+            url, referer, resolver = resource
+            headers = {'Referer': referer} if referer else {}
+            data = fetch_resolver(url, self.resolver, headers) if resolver else _download(url, referer)
+            return data, 'video/mp4' if init else 'application/octet-stream'
         raise ValueError('unknown path')
 
     def close(self):

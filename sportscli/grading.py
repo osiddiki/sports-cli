@@ -10,6 +10,8 @@ import time
 import urllib.parse
 import urllib.request
 
+from . import merge
+
 
 def _permitted(url, local_port):
     """Allow public hosts and the loopback relay explicitly selected for this test."""
@@ -101,10 +103,13 @@ def inspect_stream(url, headers=None, *, quick=False):
             # follow URLs embedded in an untrusted playlist from this input.
             # A quick check reads less; the first keyframe's header is enough for the height,
             # and half a megabyte is enough to tell a fast server from one that will stall.
-            probe_data = sample + res.read((512 if quick else 2048) * 1024 - len(sample))
+            max_read = (512 if quick else 2048) * 1024
+            probe_data = sample + res.read(max_read - len(sample))
             elapsed = time.monotonic() - first_byte
             length = res.headers.get('Content-Length')
             size = int(length) if length and length.isdigit() and int(length) > 0 else (bandwidth or 0) * (duration or 0) / 8
+            if not size and len(probe_data) < max_read:
+                size = len(probe_data)
             if duration and size and elapsed > 0 and len(probe_data) >= min(size, 64 * 1024):
                 # How many seconds of video arrive per second of download; below 1 the player falls behind.
                 speed = round((len(probe_data) - len(sample)) / elapsed * duration / size, 1)
@@ -114,15 +119,27 @@ def inspect_stream(url, headers=None, *, quick=False):
 
     if ffprobe and probe_data and len(probe_data) > 512:
         command = [ffprobe, '-v', 'error', '-select_streams', 'v:0',
-                   '-show_entries', 'stream=height', '-of', 'json', 'pipe:0']
+                   '-show_entries', 'stream=height:format=bit_rate', '-of', 'json', 'pipe:0']
         try:
             result = subprocess.run(command, input=probe_data, capture_output=True, timeout=12, check=False)
             if result.returncode == 0:
-                streams = json.loads(result.stdout).get('streams', [])
+                parsed = json.loads(result.stdout)
+                streams = parsed.get('streams', [])
                 if streams and isinstance(streams[0].get('height'), int) and streams[0]['height'] >= 144:
                     resolution = streams[0]['height']
+                if speed is None and duration and elapsed > 0 and len(probe_data) >= 64 * 1024:
+                    fmt_rate = (parsed.get('format') or {}).get('bit_rate')
+                    if isinstance(fmt_rate, (int, str)) and str(fmt_rate).isdigit() and int(fmt_rate) > 0:
+                        est_size = int(fmt_rate) * duration / 8
+                        speed = round((len(probe_data) - len(sample)) / elapsed * duration / est_size, 1)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
+    if speed is None and elapsed > 0 and len(probe_data) >= 64 * 1024 and probe_data[:1] == b'\x47':
+        min_ts, max_ts = merge.ts_timestamp_bounds(probe_data)
+        if min_ts is not None and max_ts is not None:
+            probe_dur = merge.pts_seconds(max_ts, min_ts)
+            if 0.1 <= probe_dur <= 60:
+                speed = round(probe_dur / elapsed, 1)
     return {'latency_ms': latency_ms, 'height': resolution, 'speed': speed}
 
 
@@ -131,8 +148,6 @@ def source_key(feed):
         return feed.source + ':' + str(feed.metadata['provider'])
     if feed.source == 'PPV':
         return 'PPV:' + feed.side + ':' + feed.label.split('|', 1)[0].strip()
-    if feed.source == 'NBA Bite':
-        return feed.source + ':' + ':'.join(part.strip() for part in feed.label.split('|')[:2])
     # Directory labels have provider name first; do not store expiring URLs or event data.
     return feed.source + ':' + feed.label.split('|', 1)[0].strip()
 

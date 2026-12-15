@@ -13,8 +13,8 @@ import html
 import ipaddress
 import http.cookies
 import hashlib
-import http.client
 import http.server
+import itertools
 import json
 import re
 import secrets
@@ -29,10 +29,10 @@ from collections import OrderedDict
 from http import HTTPStatus
 from typing import NamedTuple
 
-from . import app, providers, relay, remote, replays, smart_search, tv, webauth
+from . import app, providers, relay, remote, replays, shows, smart_search, tv, webauth
 
 PORT = 8765
-MIN_VISIBLE = 5
+MIN_VISIBLE = app.MIN_VISIBLE_SOURCES
 CHANNEL_TTL = 600
 PROXY_LIMIT = 8000
 URI_ATTRIBUTE = re.compile(r'URI="([^"]+)"')
@@ -82,6 +82,7 @@ def password_routes(token):
         Route('GET', f'/{token}/index.html', SESSION, 'exact'),
         Route('GET', f'/{token}/manifest.json', SESSION, 'exact'),
         Route('GET', f'/{token}/p/', SESSION, 'prefix'),
+        Route('GET', f'/{token}/media/', SESSION, 'prefix'),
     ]
     routes.extend(Route('GET', f'/{token}/{api.name}', api.access, 'exact') for api in _API)
     return routes
@@ -103,30 +104,30 @@ class Listing:
     def __init__(self, feeds, live=True):
         self.feeds, self.live = feeds, live
         self.checks = {}  # index -> ('checking' | 'OK' | 'n/a' | 'Failed' | 'HTTP n', height, speed)
-        self.created = time.monotonic()
+        self.revision = secrets.token_hex(8)
 
     def failed(self, index):
-        status = self.checks.get(index, ('',))[0]
-        return status == 'Failed' or status.startswith('HTTP ')
+        return app.failed_source_check(self.checks.get(index, (None,))[0])
 
     def rows(self):
-        def rank(index):
-            status, height, speed = self.checks.get(index, ('', None, None))
-            group = 0 if status == 'OK' else 2 if self.failed(index) else 1
-            return group, app.smoothness(speed) if status == 'OK' else 1, -(height or 0)
-        order = sorted(range(len(self.feeds)), key=rank)
-        working = [i for i in order if not self.failed(i)]
-        # Keep a few sources on screen even when every check failed; something beats nothing.
-        shown = set(working) | set([i for i in order if self.failed(i)][:max(0, MIN_VISIBLE - len(working))])
+        checks = self.checks.copy()
+        default = (None, None, None)
+        failed = [i for i in range(len(self.feeds)) if app.failed_source_check(checks.get(i, default)[0])]
+        minimum_failed = max(0, MIN_VISIBLE - (len(self.feeds) - len(failed)))
+        hidden = set(failed[minimum_failed:])
+        order = sorted(range(len(self.feeds)), key=lambda i: app.source_rank(self.feeds[i], *checks.get(i, default)))
         rows = []
         for index in order:
             feed = self.feeds[index]
-            status, height, speed = self.checks.get(index, ('', None, None))
-            display = app.describe_feed(feed, {'height': height, 'speed': speed}, status or None)
+            status, height, speed = checks.get(index, default)
+            display = app.describe_feed(feed, {'height': height, 'speed': speed}, status)
             rows.append({'i': index, 'name': display.name, 'side': display.side, 'quality': display.quality,
-                         'status': display.check, 'detail': display.detail, 'failed': self.failed(index),
-                         'hidden': index not in shown, 'ok': status == 'OK'})
+                         'status': display.check, 'detail': display.detail, 'failed': app.failed_source_check(status),
+                         'hidden': index in hidden, 'ok': status == 'OK', 'checking': status == 'checking'})
         return rows
+
+    def payload(self):
+        return {'sources': self.rows(), 'revision': self.revision}
 
 
 class Web:
@@ -241,7 +242,8 @@ class Web:
         return channels
 
     def channel_list(self):
-        return [{'name': channel.name, 'featured': channel.featured, 'count': len(channel.sources)}
+        return [{'name': channel.name, 'featured': channel.featured, 'group': channel.group,
+                 'count': len(channel.sources)}
                 for channel in self.directory()]
 
     def listing(self, query):
@@ -251,15 +253,20 @@ class Web:
             name = 'r:' + query['replay']
         else:
             name = f"g:{query['league']}:{query['game']}"
-        with self.lock: found = self.listings.get(name)
-        if found and (query.get('refresh') != '1'): return found
+        with self.lock: previous = self.listings.get(name)
+        if previous and query.get('refresh') != '1': return previous
         live = True
         if name.startswith('c:'):
             channel = next((item for item in self.directory() if item.name == query['channel']), None)
             if channel is None: raise KeyError('channel not found; reload the channel list')
-            feeds = [app.Feed(source.provider, source.label, url=source.url, kind=source.kind,
-                              headers=dict(source.headers), metadata={'referer': source.referer} if source.referer else {})
-                     for source in channel.sources]
+            feeds = []
+            for source in channel.sources:
+                metadata = {'referer': source.referer} if source.referer else {}
+                if source.kind == 'file':
+                    metadata['file'] = shows.relative(source.url)
+                    metadata['subtitle'] = shows.relative(source.subs) if source.subs else ''
+                feeds.append(app.Feed(source.provider, source.label, url=source.url, kind=source.kind,
+                                      headers=dict(source.headers), metadata=metadata))
         elif name.startswith('r:'):
             live = False
             with self.lock: game = self.replay_games.get(query['replay'])
@@ -280,111 +287,114 @@ class Web:
                 raise error
         else:
             with self.lock: game = self.games.get((query['league'], query['game']))
+            if game is None:
+                self.game_list(query['league'], query.get('day'))
+                with self.lock: game = self.games.get((query['league'], query['game']))
             if game is None: raise KeyError('unknown game; reload the schedule')
             feeds, _ = app.fetch_feeds(game, dict(self.config))
             feeds = [feed for feed in feeds if feed.kind != 'web']
         found = Listing(feeds, live=live)
+        if live:
+            kinds = self.player.sampleable_kinds()
+            candidates = (i for i, feed in enumerate(feeds) if feed.kind in kinds)
+            for i in itertools.islice(candidates, app.AUTO_CHECKS_PER_SCREEN):
+                found.checks[i] = ('checking', None, None)
         with self.lock:
+            current = self.listings.get(name)
+            if current is not None and current is not previous: return current
             self.listings[name] = found
             if len(self.listings) > 40: self.listings.pop(next(iter(self.listings)))
-        if live:
-            for index, feed in enumerate(feeds[:80]):
-                if feed.kind in ('sf', 'direct', 'candidate'):
-                    found.checks[index] = ('checking', None, None)
-                    self.checks.submit(self.check, found, index)
+        for index in list(found.checks):
+            self.checks.submit(self.check, name, found, index)
         return found
 
-    def check(self, found, index):
+    def check(self, name, found, index):
+        with self.lock:
+            if self.listings.get(name) is not found or found.failed(index): return
         try:
-            result = app.quick_probe_feed(found.feeds[index])
-            found.checks[index] = ('OK', result.get('height'), result.get('speed')) if result else ('n/a', None, None)
+            result = self.player.auto_probe(found.feeds[index])
+            checked = ('OK', result.get('height'), result.get('speed')) if result else ('n/a', None, None)
         except urllib.error.HTTPError as exc:
-            found.checks[index] = (f'HTTP {exc.code}', None, None)
+            checked = (f'HTTP {exc.code}', None, None)
         except Exception:  # noqa: BLE001 - providers fail in many ways
-            found.checks[index] = ('Failed', None, None)
+            checked = ('Failed', None, None)
+        with self.lock:
+            if not found.failed(index): found.checks[index] = checked
 
     # Playback
 
     def play(self, query):
         found = self.listing(query)
+        if query.get('revision', found.revision) != found.revision:
+            raise ValueError('The source list changed. Refresh it and choose a source again.')
         index = int(query['i'])
         feed = found.feeds[index]
-        backups = self.backups(found, index) if (found.live and query.get('backup') != '0') else []
+        if feed.kind == 'file':
+            return self.local_session(feed)
+
+        backups = self.backups(found, index, limit=4) if (found.live and query.get('backup') != '0') else []
         pool = concurrent.futures.ThreadPoolExecutor(len(backups)) if backups else None
         pending = [(pool.submit(self.player.resolve_feed, found.feeds[i]), found.feeds[i]) for i in backups] if pool else []
+        note = ''
         try:
-            url, headers = self.player.resolve_feed(feed)
-            if pending:
-                primary_height = found.checks.get(index, (None, None, None))[1] or app.listed_height(feed)
-                backup_heights = {id(found.feeds[i]): found.checks.get(i, (None, None, None))[1] for i in backups}
-                url, headers = self.player.merge_backup(
-                    url, headers, pending, primary_height=primary_height, backup_heights=backup_heights)
-        except Exception as exc:
-            found.checks[index] = ('Failed', None, None)
-            raise RuntimeError(f'Source unavailable: {exc}') from exc
+            recovery = self.player.fallback_from_pending(pending, budget=6) if query.get('recover') == '1' else None
+            try:
+                url, headers = recovery.resolved if recovery else self.player.resolve_feed(feed)
+            except app.DependencyError:
+                raise
+            except Exception as exc:
+                found.checks[index] = ('Failed', None, None)
+                fallback = self.player.fallback_from_pending(pending)
+                if fallback is None:
+                    raise RuntimeError(f'Source unavailable: {exc}') from exc
+                url, headers = fallback.resolved
+                note = f'Fallback: {fallback.feed.source} after {feed.source} failed.'
+            else:
+                if recovery:
+                    note = f'Reconnected with {recovery.feed.source}.'
+                elif pending:
+                    primary_height = found.checks.get(index, (None, None, None))[1] or app.listed_height(feed)
+                    backup_heights = {id(found.feeds[i]): found.checks.get(i, (None, None, None))[1] for i in backups}
+                    url, headers = self.player.merge_backup(
+                        url, headers, pending, primary_height=primary_height, backup_heights=backup_heights)
+                    note = self.player.stream_notes.pop(url, '').strip()
         finally:
             if pool: pool.shutdown(wait=False, cancel_futures=True)
-        note = self.player.stream_notes.pop(url, '').strip()
         # The terminal front end starts mpv itself; give it the same cache, retry and stall options as the app.
         options = app.mpv_command('', cache=self.player.cache)[1:-2]
         return {'url': self.register(url, headers, '.m3u8', allow_local=True), 'note': note, 'mpv': options}
 
-    def backups(self, found, index):
-        """Up to two other working sources for the same broadcast side, never mixing home and away."""
+    def local_session(self, feed):
+        """An episode kept on disk: the page streams it through the media route, with its subtitles."""
+        rel = feed.metadata.get('file') or ''
+        if not rel or shows.resolve(rel) is None: raise KeyError('episode file not found; reload the TV list')
+        subtitles = ''
+        if feed.metadata.get('subtitle') and shows.resolve(feed.metadata['subtitle']) is not None:
+            subtitles = f'/{self.token}/media/{urllib.parse.quote(feed.metadata["subtitle"])}'
+        options = app.mpv_command('', cache=self.player.cache)[1:-2]
+        return {'url': f'/{self.token}/media/{urllib.parse.quote(rel)}', 'note': '', 'mpv': options,
+                'subtitles': subtitles}
+
+    def backups(self, found, index, limit=2):
+        """Up to `limit` other working sources for the same broadcast side, never mixing home and away."""
         feed = found.feeds[index]
         options = [i for i, item in enumerate(found.feeds) if i != index and not found.failed(i) and item.url != feed.url
                    and (feed.side == 'unknown' or item.side in (feed.side, 'unknown'))]
         options.sort(key=lambda i: app.backup_rank(found.feeds[i], feed, *found.checks.get(i, (None, None, None))))
-        return options[:2]
+        return options[:limit]
 
     def _local_relay(self, url):
         local = getattr(getattr(self, 'player', None), 'relay', None)
         return local if local is not None and url.startswith(local.base + '/') else None
 
     def _ppv_resolver(self, url):
-        """The app's PPV helper, only on its configured loopback port."""
-        try:
-            base = urllib.parse.urlsplit(app.RESOLVER)
-            parsed = urllib.parse.urlsplit(url)
-        except ValueError:
-            return False
-        if parsed.scheme != (base.scheme or 'http') or parsed.username or parsed.password:
-            return False
-        if parsed.hostname not in ('127.0.0.1', 'localhost'):
-            return False
-        return (parsed.port or 80) == (base.port or 38765)
+        return relay.is_resolver_url(url, app.RESOLVER)
 
     def _local_target(self, url, *, allow_local=False):
         return allow_local and (self._local_relay(url) is not None or self._ppv_resolver(url))
 
     def _fetch_ppv(self, url, headers, timeout=20, limit=relay.MAX_SEGMENT):
-        """Fetch the allowlisted helper, connecting only to 127.0.0.1. Public redirects use the public client."""
-        current = url
-        for _ in range(6):
-            if self._ppv_resolver(current):
-                parts = urllib.parse.urlsplit(current)
-                target = (parts.path or '/') + ('?' + parts.query if parts.query else '')
-                request_headers = {'User-Agent': relay.UA, 'Accept': '*/*', 'Host': parts.netloc, **(headers or {})}
-                connection = http.client.HTTPConnection('127.0.0.1', parts.port or 38765, timeout=timeout)
-                try:
-                    connection.request('GET', target, headers=request_headers)
-                    response = connection.getresponse()
-                    data = response.read(limit + 1)
-                    status, location = response.status, response.getheader('Location')
-                finally:
-                    connection.close()
-                if len(data) > limit:
-                    raise ValueError('response too large')
-                if status in (301, 302, 303, 307, 308) and location:
-                    current = urllib.parse.urljoin(current, location)
-                    continue
-                if status >= 400:
-                    raise ValueError(f'helper returned HTTP {status}')
-                return data
-            if providers.public_url(current, any_port=True, require_dns=True):
-                return relay._download(current, headers=headers, timeout=timeout, limit=limit)
-            raise ValueError('non-public proxy target rejected')
-        raise ValueError('too many redirects')
+        return relay.fetch_resolver(url, app.RESOLVER, headers, timeout, limit)
 
     def register(self, url, headers, suffix, *, allow_local=False):
         if not self._local_target(url, allow_local=allow_local):
@@ -644,6 +654,40 @@ def start(config, host='0.0.0.0', port=PORT):
             self.extra.append(self.cookie(webauth.SESSION_COOKIE, '', 0))
             self.redirect('/login')
 
+        def serve_media(self, rel):
+            """An episode file or its subtitle file, streamed with byte ranges so the player can seek."""
+            target = shows.resolve(rel)
+            if target is None: return self.reply(404, b'Not found', 'text/plain')
+            kind = {'.vtt': 'text/vtt; charset=utf-8', '.srt': 'text/plain; charset=utf-8',
+                    '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.webm': 'video/webm',
+                    '.mkv': 'video/x-matroska'}.get(target.suffix.lower(), 'application/octet-stream')
+            try: size = target.stat().st_size
+            except OSError: return self.reply(404, b'Not found', 'text/plain')
+            start, end, partial = 0, max(0, size - 1), False
+            wanted = self.headers.get('Range', '')
+            if wanted.startswith('bytes=') and size:
+                first, _, last = wanted[6:].split(',')[0].strip().partition('-')
+                try:
+                    if first: start, end = int(first), (int(last) if last else size - 1)
+                    elif last: start, end = max(0, size - int(last)), size - 1
+                    start = max(0, min(start, size - 1)); end = max(start, min(end, size - 1)); partial = True
+                except ValueError: start, end, partial = 0, size - 1, False
+            self.send_response(206 if partial else 200)
+            self.send_header('Content-Type', kind)
+            self.send_header('Accept-Ranges', 'bytes')
+            self.send_header('Cache-Control', 'private, max-age=600')
+            self.send_header('Content-Length', str(max(0, end - start + 1) if size else 0))
+            if partial: self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+            for cookie in self.extra: self.send_header('Set-Cookie', cookie)
+            self.end_headers()
+            remaining = end - start + 1 if size else 0
+            with open(target, 'rb') as source:
+                source.seek(start)
+                while remaining > 0:
+                    chunk = source.read(min(262144, remaining))
+                    if not chunk: break
+                    self.wfile.write(chunk); remaining -= len(chunk)
+
         def reply(self, status, body, kind, *, compress=False):
             encoding = None
             if compress and len(body) >= 1024:
@@ -702,6 +746,8 @@ def start(config, host='0.0.0.0', port=PORT):
                     page = page.replace('<!--LOGOUT-->', logout)
                     return self.reply(200, page.encode(), 'text/html; charset=utf-8', compress=True)
                 if path == 'manifest.json': return self.reply(200, MANIFEST.encode(), 'application/manifest+json')
+                if path.startswith('media/'):
+                    return self.serve_media(urllib.parse.unquote(path[len('media/'):]))
                 if path.startswith('p/'):
                     body, kind = web.proxy(path[2:].split('.')[0])
                     return self.reply(200, body, kind)
@@ -793,7 +839,7 @@ video{width:100%;background:#000;border-radius:12px;aspect-ratio:16/9;display:bl
 </style></head><body>
 <header><div class="hdr"><button id="back" onclick="history.back()">&larr;</button><h1 id="title">Sports</h1>
 <a class="tab" id="tab-sports" href="#/">Sports</a><a class="tab" id="tab-tv" href="#/tv">TV</a><a class="tab" id="tab-replays" href="#/replays">Replays</a><a class="tab" id="tab-search" href="#/search">Search</a><!--LOGOUT--></div></header>
-<main><div id="player-wrap"><video id="video" controls playsinline autoplay></video><div class="bar"><button id="jump-live" onclick="jumpLive()">Jump to live</button></div></div><div id="status"></div><div id="view"></div></main>
+<main><div id="player-wrap"><video id="video" controls playsinline autoplay></video><div class="bar"><button id="jump-live" onclick="jumpLive()">Jump to live</button></div></div><div id="status" role="status"></div><div id="view"></div></main>
 <script>
 const view = document.getElementById('view'), statusLine = document.getElementById('status'), video = document.getElementById('video'), playerWrap = document.getElementById('player-wrap'), jumpLiveBtn = document.getElementById('jump-live');
 let hls = null, timer = null, channels = null, replayLeagues = null, showFailed = false, sideFilter = 'all', route = 0;
@@ -801,7 +847,13 @@ let backupEnabled = localStorage.getItem('backup') !== '0';
 let playback = null, activeSourceIdx = null;
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 async function api(path) {
-  const r = await fetch(path); const data = await r.json().catch(() => ({error: 'Bad reply'}));
+  const r = await fetch(path, {signal: globalThis.AbortSignal?.timeout?.(50000)});
+  if (r.redirected && new URL(r.url).pathname === '/login') {
+    throw new Error('Your session expired. Reload the page and sign in again.');
+  }
+  const data = await r.json().catch(() => {
+    throw new Error(r.ok ? 'The server returned an unreadable response.' : `The server returned HTTP ${r.status}.`);
+  });
   if (!r.ok) throw new Error(data.error || r.status); return data;
 }
 let hlsLibrary;
@@ -827,7 +879,9 @@ function frame(title, back, tab) {
 function cancelRetry(session) {
   if (!session) return;
   clearTimeout(session.retryTimer);
+  clearTimeout(session.stallTimer);
   session.retryTimer = null;
+  session.stallTimer = null;
   session.probing = false;
 }
 function stop() {
@@ -845,16 +899,32 @@ function clearHls() {
 function say(text) { statusLine.textContent = text || ''; }
 function requestPlayback(session) {
   video.play().catch(error => {
-    if (playback === session && error.name === 'NotAllowedError') say('Tap play to continue.');
+    if (playback === session && error.name === 'NotAllowedError') {
+      session.userPaused = true;
+      cancelRetry(session);
+      say('Tap play to continue.');
+    }
   });
+}
+function watchPlayback(session) {
+  if (playback !== session || !session?.url || session.userPaused || session.retryTimer ||
+      session.resolving || document.hidden || video.ended) return;
+  clearTimeout(session.stallTimer);
+  session.stallTimer = setTimeout(() => {
+    session.stallTimer = null;
+    if (!document.hidden) retryPlayback(session, true, true);
+  }, 12000);
 }
 function jumpLive() {
   if (hls && hls.liveSyncPosition) { video.currentTime = hls.liveSyncPosition; }
   else if (video.seekable?.length) { video.currentTime = video.seekable.end(video.seekable.length - 1); }
 }
 function todayStr() {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const date = new Intl.DateTimeFormat('en', {
+    timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts();
+  const parts = Object.fromEntries(date.map(({type, value}) => [type, value]));
+  return `${parts.year}-${parts.month}-${parts.day}`;
 }
 function shiftDay(dayStr, delta) {
   const [y, m, d] = dayStr.split('-').map(Number);
@@ -867,8 +937,10 @@ function formatDay(dayStr) {
   return new Date(y, m - 1, d).toLocaleDateString([], {weekday: 'short', month: 'short', day: 'numeric'});
 }
 
-function retryPlayback(session, restart) {
-  if (playback !== session || session.userPaused) return;
+function retryPlayback(session, restart, renew = false) {
+  if (playback !== session || session.userPaused || session.resolving || video.ended) return;
+  clearTimeout(session.stallTimer);
+  session.stallTimer = null;
   if (session.probing) {
     cancelRetry(session);
     restart = true;
@@ -878,7 +950,7 @@ function retryPlayback(session, restart) {
   const delay = 500 * (2 ** session.retries++);
   session.healthySince = null;
   say('Stream interrupted. Reconnecting...');
-  session.retryTimer = setTimeout(() => {
+  session.retryTimer = setTimeout(async () => {
     session.retryTimer = null;
     if (playback !== session || session.userPaused) return;
     if (hls && !restart) {
@@ -887,19 +959,38 @@ function retryPlayback(session, restart) {
       session.retryTimer = setTimeout(() => {
         session.retryTimer = null;
         session.probing = false;
-        if (video.currentTime < position + 0.25) retryPlayback(session, true);
+        if (video.currentTime < position + 0.25) retryPlayback(session, true, true);
+        else watchPlayback(session);
       }, 5000);
       hls.startLoad();
       return;
     }
+    if (session.isLive && (renew || session.retries > 1)) {
+      session.resolving = true;
+      const alternate = session.retries % 2 === 0 ? '&recover=1' : '';
+      let data;
+      try {
+        data = await api(session.path + alternate);
+      } catch {
+      } finally {
+        session.resolving = false;
+      }
+      if (playback !== session || session.userPaused) return;
+      if (!data) { retryPlayback(session, true, true); return; }
+      session.url = data.url;
+      session.note = data.note;
+    }
+    if (!session.isLive && session.started && video.currentTime > 0) session.resumeAt = video.currentTime;
     session.restarting = true;
     try {
       if (hls) { clearHls(); startHls(session); }
-      else video.load();
+      else if (video.getAttribute('src') === session.url) video.load();
+      else video.src = session.url;
     } finally {
       session.restarting = false;
     }
     requestPlayback(session);
+    watchPlayback(session);
   }, delay);
 }
 
@@ -931,7 +1022,7 @@ async function sports(league, day) {
   try {
     const games = await api('api/games?league=' + encodeURIComponent(league) + '&day=' + encodeURIComponent(day)); if (mine !== route) return;
     list.className = '';
-    list.innerHTML = games.length ? games.map(g => `<a class="row" href="#/game/${league}/${g.id}"><div class="t">${g.state === 'live' ? '<span class="live">LIVE</span>' : ''}${esc(g.title)}</div><div class="s">${new Date(g.start).toLocaleString([], {weekday:'short', hour:'numeric', minute:'2-digit'})}${g.tv ? ' · ' + esc(g.tv) : ''}</div></a>`).join('')
+    list.innerHTML = games.length ? games.map(g => `<a class="row" href="#/game/${league}/${g.id}/${day}"><div class="t">${g.state === 'live' ? '<span class="live">LIVE</span>' : ''}${esc(g.title)}</div><div class="s">${new Date(g.start).toLocaleString([], {weekday:'short', hour:'numeric', minute:'2-digit'})}${g.tv ? ' · ' + esc(g.tv) : ''}</div></a>`).join('')
       : '<p class="muted">No live or upcoming games for this date.</p>';
   } catch (e) { list.textContent = 'Could not load games: ' + e.message; }
 }
@@ -947,8 +1038,12 @@ async function tvList() {
     const words = q.value.toLowerCase().split(/\s+/).filter(Boolean);
     const hits = channels.filter(c => words.every(w => c.name.toLowerCase().includes(w)));
     const shown = words.length ? hits.slice(0, 200) : hits.filter(c => c.featured).concat(hits.filter(c => !c.featured).slice(0, 60));
+    const row = c => `<a class="row" href="#/channel/${encodeURIComponent(c.name)}"><div class="t">${esc(c.name)}</div><div class="s">${c.group === 'shows' ? (c.count === 1 ? 'episode' : c.count + ' episodes') : c.count + ' source' + (c.count === 1 ? '' : 's')}</div></a>`;
+    const part = (title, items) => items.length ? (title ? `<div class="sec">${title}</div>` : '') + items.map(row).join('') : '';
+    const series = shown.filter(c => c.group === 'shows'), live = shown.filter(c => c.group !== 'shows');
     box.className = '';
-    box.innerHTML = shown.map(c => `<a class="row" href="#/channel/${encodeURIComponent(c.name)}"><div class="t">${esc(c.name)}</div><div class="s">${c.count} source${c.count === 1 ? '' : 's'}</div></a>`).join('') + (hits.length > shown.length ? `<p class="muted">Search to see all ${hits.length} channels.</p>` : '');
+    box.innerHTML = part(series.length ? 'TV Shows' : '', series) + part(series.length ? 'Live TV' : '', live) +
+      (hits.length > shown.length ? `<p class="muted">Search to see all ${hits.length} channels.</p>` : '');
   };
   q.oninput = draw; draw();
 }
@@ -1003,50 +1098,88 @@ async function searchView(initial) {
 async function sources(query, title, tab, isLive = true) {
   frame(title, true, tab); stop();
   sideFilter = 'all';
-  view.innerHTML = '<p class="muted">Finding sources...</p>';
   const mine = route;
-  const draw = async (forceRefresh = false) => {
-    if (mine !== route) return;
-    let data;
-    try { data = await api('api/sources?' + query + (forceRefresh ? '&refresh=1' : '')); } catch (e) { view.innerHTML = '<p>Could not find sources: ' + esc(e.message) + '</p>'; return; }
-    if (mine !== route) return;
-    const rows = data.sources, hidden = rows.filter(r => r.hidden).length;
+  let rows = [], revision, loading = true, problem = '', markup = '', request = 0;
+  let pressing = false;
+  const render = () => {
+    if (mine !== route || pressing) return;
+    const hidden = rows.filter(r => r.hidden).length;
+    const checking = rows.filter(r => r.checking).length;
     const sides = new Set(rows.map(r => r.side).filter(s => s && s !== '-'));
-    let visible = rows.filter(r => showFailed || !r.hidden);
+    const selected = playback?.revision === revision ? activeSourceIdx : null;
+    let visible = rows.filter(r => showFailed || !r.hidden || r.i === selected);
     if (sideFilter !== 'all') visible = visible.filter(r => r.side === sideFilter);
-    const cls = s => s.startsWith('Smooth') || s.startsWith('OK') ? 'OK' : s.startsWith('May lag') ? 'lag' : /Failed|HTTP/.test(s) ? 'fail' : '';
-    const controls = `<div class="bar"><button onclick="refresh(true)">Refresh</button>${sides.size > 1 ? `<button class="${sideFilter === 'all' ? 'tab on' : ''}" onclick="sideFilter='all';refresh()">All</button>${[...sides].map(s => `<button class="${sideFilter === s ? 'tab on' : ''}" onclick="sideFilter='${esc(s)}';refresh()">${esc(s)}</button>`).join('')}` : ''}<span class="spacer"></span>${isLive ? `<button class="${backupEnabled ? 'tab on' : ''}" onclick="toggleBackup()">Backup: ${backupEnabled ? 'on' : 'off'}</button>` : ''}</div>`;
-    view.innerHTML = controls
-      + (visible.length ? visible.map(r => `<button class="row ${activeSourceIdx === r.i ? 'active' : ''}" onclick="play(${esc(JSON.stringify(query))}, ${r.i}, this, ${isLive})"><div class="t">${esc(r.name)}</div><div class="s"><span class="${cls(r.status)}">${esc(r.status)}</span> · ${esc(r.quality)}${r.side !== '-' ? ' · ' + esc(r.side) : ''}${r.detail ? ' · ' + esc(r.detail) : ''}</div></button>`).join('') : '<p class="muted">No sources found yet. Try again closer to start time.</p>')
-      + (hidden ? `<button onclick="showFailed=!showFailed;refresh()">${showFailed ? 'Hide' : 'Show'} ${hidden} failed</button>` : '');
-    if (rows.some(r => r.status === 'Checking')) timer = setTimeout(() => draw(false), 2000);
+    const cls = row => row.failed ? 'fail' : row.status.startsWith('May lag') ? 'lag' : row.ok ? 'OK' : '';
+    const controls = `<div class="bar"><button onclick="refresh(true)" ${loading ? 'disabled' : ''}>Refresh</button>${sides.size > 1 ? `<button class="${sideFilter === 'all' ? 'tab on' : ''}" onclick="filterSources('all')">All</button>${[...sides].map(s => `<button class="${sideFilter === s ? 'tab on' : ''}" onclick="filterSources('${esc(s)}')">${esc(s)}</button>`).join('')}` : ''}<span class="spacer"></span>${isLive ? `<button class="${backupEnabled ? 'tab on' : ''}" onclick="toggleBackup()">Backup: ${backupEnabled ? 'on' : 'off'}</button>` : ''}</div>`;
+    const message = loading ? 'Finding sources…' : problem || (checking ? `Checking ${checking} ${checking === 1 ? 'source' : 'sources'}…` : '');
+    const next = controls + (message ? `<p class="muted" role="status">${esc(message)}</p>` : '')
+      + (visible.length ? visible.map(r => `<button class="row ${selected === r.i ? 'active' : ''}" ${loading ? 'disabled' : ''} onclick="play(${esc(JSON.stringify(query))}, ${r.i}, this, ${isLive}, '${revision}')"><div class="t">${esc(r.name)}</div><div class="s"><span class="${cls(r)}">${esc(r.status)}</span> · ${esc(r.quality)}${r.side !== '-' ? ' · ' + esc(r.side) : ''}${r.detail ? ' · ' + esc(r.detail) : ''}</div></button>`).join('') : !message ? '<p class="muted">No sources available.</p>' : '')
+      + (hidden ? `<button onclick="toggleFailed()">${showFailed ? 'Hide' : 'Show'} ${hidden} failed</button>` : '');
+    if (next !== markup) view.innerHTML = markup = next;
   };
-  window.refresh = (force = false) => { clearTimeout(timer); draw(force); };
-  window.toggleBackup = () => { backupEnabled = !backupEnabled; try { localStorage.setItem('backup', backupEnabled ? '1' : '0'); } catch (e) {} refresh(); };
-  draw(false);
+  const load = async (force = false) => {
+    if (mine !== route) return;
+    clearTimeout(timer);
+    const current = ++request;
+    if (force) loading = true;
+    render();
+    try {
+      const data = await api('api/sources?' + query + (force ? '&refresh=1' : ''));
+      if (mine !== route || current !== request) return;
+      rows = data.sources;
+      revision = data.revision;
+      problem = '';
+    } catch (err) {
+      if (mine !== route || current !== request) return;
+      problem = 'Could not load sources. ' + err.message;
+    }
+    loading = false;
+    render();
+    if (!problem && rows.some(r => r.checking)) timer = setTimeout(load, 2000);
+  };
+  const release = () => { if (pressing) { pressing = false; setTimeout(render, 0); } };
+  view.onpointerdown = () => { pressing = true; };
+  view.onpointerup = view.onpointercancel = view.onpointerleave = release;
+  window.refresh = load;
+  window.filterSources = side => { sideFilter = side; render(); };
+  window.toggleFailed = () => { showFailed = !showFailed; render(); };
+  window.toggleBackup = () => { backupEnabled = !backupEnabled; try { localStorage.setItem('backup', backupEnabled ? '1' : '0'); } catch (e) {} render(); };
+  load();
 }
 
-async function play(query, i, button, isLive = true) {
+async function play(query, i, button, isLive = true, revision) {
   stop(); activeSourceIdx = i;
   for (const el of view.querySelectorAll('.row')) el.classList.remove('active');
   button.classList.add('active');
   say('Opening ' + button.querySelector('.t').textContent + '...');
-  const session = playback = {retries: 0, userPaused: false, restarting: false};
+  const path = 'api/play?' + query + '&i=' + i + (revision ? '&revision=' + revision : '')
+    + (isLive && !backupEnabled ? '&backup=0' : '');
+  const session = playback = {path, isLive, revision, retries: 0, userPaused: false, restarting: false};
   try {
-    const urlPath = 'api/play?' + query + '&i=' + i + (isLive && !backupEnabled ? '&backup=0' : '');
-    const [data, Hls] = await Promise.all([api(urlPath), browserHls()]);
+    const [data, Hls] = await Promise.all([api(path), browserHls()]);
     if (playback !== session) return;
     session.url = data.url;
     session.note = data.note;
-    if (Hls?.isSupported()) { session.Hls = Hls; startHls(session); }
+    const progressive = /\.(mp4|m4v|webm|mkv)([?#]|$)/i.test(data.url);
+    if (data.subtitles) {
+      let track = video.querySelector ? video.querySelector('track') : null;
+      if (!track && video.appendChild) {
+        track = document.createElement('track');
+        track.kind = 'subtitles'; track.label = 'Subtitles'; track.srclang = 'en'; track.default = true;
+        video.appendChild(track);
+      }
+      if (track) track.src = data.subtitles;
+    } else if (video.querySelectorAll) video.querySelectorAll('track').forEach(t => t.remove());
+    if (progressive) video.src = data.url;
+    else if (Hls?.isSupported()) { session.Hls = Hls; startHls(session); }
     else if (video.canPlayType('application/vnd.apple.mpegurl')) video.src = data.url;
     else { say('This browser cannot play HLS video.'); return; }
-    jumpLiveBtn.style.display = isLive ? 'inline-block' : 'none';
+    jumpLiveBtn.style.display = isLive && !progressive ? 'inline-block' : 'none';
     playerWrap.style.display = 'block';
     requestPlayback(session);
     scrollTo({top: 0, behavior: 'smooth'});
   } catch (e) {
-    if (playback === session) { say(e.message + ' Try another source.'); refresh(); }
+    if (playback === session) { say(e.message + ' Try another source.'); window.refresh?.(); }
   }
 }
 video.addEventListener('error', () => {
@@ -1060,19 +1193,42 @@ video.addEventListener('pause', () => {
   cancelRetry(playback);
 });
 video.addEventListener('play', () => {
-  if (playback) playback.userPaused = false;
+  if (!playback) return;
+  playback.userPaused = false;
+  watchPlayback(playback);
 });
 video.addEventListener('playing', () => {
   if (!playback?.url) return;
   playback.started = true;
   playback.userPaused = false;
+  cancelRetry(playback);
+  watchPlayback(playback);
   say('Playing' + (playback.note ? '. ' + playback.note : '.'));
 });
-video.addEventListener('timeupdate', () => {
-  if (!playback?.retries || video.paused) return;
-  playback.healthySince ??= video.currentTime;
-  if (video.currentTime - playback.healthySince >= 15) playback.retries = 0;
+for (const event of ['waiting', 'stalled']) {
+  video.addEventListener(event, () => {
+    if (!playback?.url || playback.userPaused || playback.retryTimer || playback.resolving) return;
+    say('Buffering…');
+    if (!playback.stallTimer) watchPlayback(playback);
+  });
+}
+video.addEventListener('loadedmetadata', () => {
+  if (playback?.resumeAt > 0) {
+    video.currentTime = playback.resumeAt;
+    delete playback.resumeAt;
+  }
 });
+video.addEventListener('timeupdate', () => {
+  if (!playback?.url || video.paused || video.currentTime === playback.position) return;
+  playback.position = video.currentTime;
+  if (playback.retryTimer && !playback.probing) cancelRetry(playback);
+  watchPlayback(playback);
+  if (playback.retries) {
+    playback.healthySince ??= video.currentTime;
+    if (video.currentTime - playback.healthySince >= 15) playback.retries = 0;
+  }
+});
+document.addEventListener('visibilitychange', () => { if (!document.hidden) watchPlayback(playback); });
 
 function go() {
   route++; clearTimeout(timer); say('');
@@ -1081,7 +1237,7 @@ function go() {
   if (parts[0] === 'replays') return replaysView(parts[1]);
   if (parts[0] === 'search') return searchView(parts[1] ? decodeURIComponent(parts[1]) : '');
   if (parts[0] === 'league') return sports(parts[1], parts[2]);
-  if (parts[0] === 'game') return sources(`league=${parts[1]}&game=${parts[2]}`, 'Sources', 'sports', true);
+  if (parts[0] === 'game') return sources(`league=${parts[1]}&game=${parts[2]}` + (parts[3] ? `&day=${parts[3]}` : ''), 'Sources', 'sports', true);
   if (parts[0] === 'channel') return sources('channel=' + parts[1], decodeURIComponent(parts[1]), 'tv', true);
   if (parts[0] === 'replay') return sources('replay=' + parts[1], decodeURIComponent(parts[2] || 'Replay'), 'replays', false);
   return sports();

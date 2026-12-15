@@ -369,10 +369,19 @@ def smoothness(speed):
     return 1 if speed is None else 0 if speed >= 2 else 1 if speed >= 1.2 else 2
 
 
+def failed_source_check(status):
+    return status == 'Failed' or isinstance(status, str) and status.startswith('HTTP ')
+
+
+def source_rank(feed, status, height, speed):
+    group = 0 if status == 'OK' else 2 if failed_source_check(status) else 1
+    return group, smoothness(speed), -(height or listed_height(feed))
+
+
 def backup_rank(feed, chosen, status, height, speed):
     """Keep enough download headroom for live playback, then prefer a sharper picture."""
     pace = smoothness(speed)
-    failed = status == 'Failed' or (isinstance(status, str) and status.startswith('HTTP '))
+    failed = failed_source_check(status)
     return (failed, pace == 2, status != 'OK', feed.side != chosen.side, pace,
             -(height or listed_height(feed)), feed.kind == 'ppv')
 
@@ -642,8 +651,16 @@ def resolve_streamfree(feed, *, timeout=12):
         match = re.search(r'const\s+_0x\s*=\s*(\{.*?\})\s*;', page, re.S)
         if not match:
             raise ValueError('StreamFree player did not provide playlist tokens')
-        tokens = json.loads(match.group(1)).get(quality)
-        if not isinstance(tokens, dict) or not all(key in tokens for key in ('_t', '_e', '_n')):
+        data = json.loads(match.group(1))
+        # Pages now key the token set by full variant (e.g. `lakers1080p2`); older ones by quality.
+        tokens = data.get(variant) if isinstance(data, dict) else None
+        if not isinstance(tokens, dict): tokens = data.get(quality) if isinstance(data, dict) else None
+        # The player now signs segments with _s/_sa; older pages used _n for the nonce.
+        if isinstance(tokens, dict) and all(key in tokens for key in ('_t', '_e', '_s', '_sa')):
+            fields = ('_t', '_e', '_s', '_sa')
+        elif isinstance(tokens, dict) and all(key in tokens for key in ('_t', '_e', '_n')):
+            fields = ('_t', '_e', '_n')
+        else:
             raise ValueError('StreamFree playlist tokens are missing')
         info = stream_key.result()
     finally:
@@ -655,7 +672,7 @@ def resolve_streamfree(feed, *, timeout=12):
     else:
         server = info.get('server_name') or 'origin'
         route = 'live-externalcdn' if server == 'externalcdn' else 'live-cdn' if server != 'origin' else 'live'
-        query = urllib.parse.urlencode({k: tokens[k] for k in ('_t', '_e', '_n')})
+        query = urllib.parse.urlencode({k: tokens[k] for k in fields})
         url = f'{SF_ROOT}/{route}/{urllib.parse.quote(variant)}/index.m3u8?{query}'
     headers = {'Referer': feed.url, 'Origin': SF_ROOT, 'User-Agent': UA}
     return url, headers
@@ -671,7 +688,9 @@ def check_playlist(url, headers=None):
 
 
 def streamfree_wraps_segments(url, manifest, headers):
-    """Detect StreamFree's PNG transport-stream chunks using a small segment sample."""
+    """Detect image-wrapped transport streams using a small segment sample.
+    StreamFree keeps the packets in a PNG chunk; Pitsport's player stores them in the
+    compressed pixels, which only a full decode can confirm."""
     if any(tag in manifest for tag in ('#EXT-X-STREAM-INF', '#EXT-X-MAP', '#EXT-X-KEY', '#EXT-X-BYTERANGE')):
         return False
     segments = [line.strip() for line in manifest.splitlines() if line.strip() and not line.lstrip().startswith('#')]
@@ -681,15 +700,20 @@ def streamfree_wraps_segments(url, manifest, headers):
     req = urllib.request.Request(segment, headers=headers)
     with urllib.request.build_opener(providers.PublicRedirect()).open(req, timeout=8) as response:
         sample = response.read(256)
-    if not sample.startswith(b'\x89PNG\r\n\x1a\n'): return False
-    pos = 8
-    while pos + 8 <= len(sample):
-        size = int.from_bytes(sample[pos:pos+4], 'big')
-        tag = sample[pos+4:pos+8]
-        if tag == b'tsDa': return True
-        if size > len(sample)-pos-12: break
-        pos += size+12
-    return False
+        if not sample.startswith(b'\x89PNG\r\n\x1a\n'): return False
+        pos = 8
+        while pos + 8 <= len(sample):
+            size = int.from_bytes(sample[pos:pos+4], 'big')
+            tag = sample[pos+4:pos+8]
+            if tag == b'tsDa': return True
+            if size > len(sample)-pos-12: break
+            pos += size+12
+        body = sample + response.read(relay.MAX_SEGMENT - len(sample))
+    try:
+        relay.unwrap_segment(body)
+        return True
+    except ValueError:
+        return False
 
 
 def addon_base(manifest):
@@ -770,12 +794,13 @@ def feed_tasks(game, config):
              ('NTV', lambda: ntv_feeds(game)),
              ('SportsBite', lambda: sportsbite_feeds(game))]
     if game.league == 'nba':
-        tasks.extend([('NBA Monster', lambda: monster_feeds(game)),
-                      ('NBA Bite', lambda: directory_feeds(game))])
+        tasks.append(('NBA Monster', lambda: monster_feeds(game)))
         if game.state == 'live':
             tasks.append(('doms9', lambda: doms9_feeds(game)))
     if game.league in providers.ROXIE_PAGES:
         tasks.append(('RoxieStreams', lambda: roxie_feeds(game)))
+    if game.league in providers.PITSPORT_PAGES:
+        tasks.append(('Pitsport', lambda: pitsport_feeds(game)))
     if config.get('addon'):
         tasks.append(('Add-on', lambda: addon_feeds(config['addon'], game)))
     return tasks
@@ -821,16 +846,6 @@ def channel_side(channel, game):
     return next(iter(sides)) if len(sides) == 1 else 'unknown'
 
 
-def directory_feeds(game):
-    out = []
-    for item in providers.nbabite_entries(game, title_matches):
-        channel = item['channel'] or 'Unknown channel'
-        label = f"{item['name']} | {channel} | {item['quality']} | {item['language']}"
-        out.append(Feed('NBA Bite', label, channel_side(channel, game), item['url'], 'candidate',
-                        note='directory listing; resolved when selected', metadata={'referer':providers.NBABITE+'/'}))
-    return out
-
-
 def monster_feeds(game):
     return [Feed('NBA Monster', item['name'], url=item['url'], kind='candidate',
                  note='directory listing; resolved when selected', metadata={'referer':providers.MONSTER+'/'})
@@ -845,11 +860,33 @@ def roxie_feeds(game):
 
 
 def sportsbite_feeds(game):
-    headers = {'Referer':providers.SPORTSBITE+'/', 'Origin':providers.SPORTSBITE}
     return [Feed('SportsBite', ' | '.join(part for part in (item['name'], item['quality']) if part),
-                 url=item['url'], kind='direct', headers=dict(headers),
-                 note='plain HLS from the event page; availability not yet checked')
+                 url=item['url'], kind='candidate', metadata={'referer':providers.SPORTSBITE+'/'},
+                 note='player page keeps its current playlist; resolved when selected')
             for item in providers.sportsbite_entries(game, title_matches)]
+
+
+def pitsport_feeds(game):
+    return [Feed('Pitsport', item['name'], url=item['url'], kind='pitsport',
+                 metadata={'origin': item.get('origin', '')},
+                 note='1080p HLS from the event API; availability not yet checked')
+            for item in providers.pitsport_entries(game, title_matches)]
+
+
+def resolve_pitsport(feed, *, timeout=15):
+    """Media playlist, headers and a token-refreshing callable for one Pitsport player page."""
+    return providers.pitsport_stream(feed.url, timeout=timeout)
+
+
+def relaying_pitsport(source, relay_instance, *, timeout=15):
+    """Put a Pitsport feed behind the local relay when its segments are image-wrapped."""
+    url, headers, renew = resolve_pitsport(source, timeout=timeout)
+    manifest = check_playlist(url, headers)
+    if streamfree_wraps_segments(url, manifest, headers):
+        url = relay_instance.add_streamfree(url, headers['Referer'], renew, manifest)
+        check_playlist(url)
+        return url, {}
+    return url, headers
 
 
 def ntv_feeds(game):
@@ -889,8 +926,8 @@ def ntv_feeds(game):
 
 # Retry a failed HLS segment instead of skipping it, and refill a little more
 # after an underrun so one slow segment does not cause repeated stutters.
-HLS_OPTIONS = 'allowed_extensions=ALL,allowed_segment_extensions=ALL,extension_picky=0,seg_max_retry=3'
-STALL_OPTIONS = ('cache-pause-wait=4', 'network-timeout=20')
+HLS_OPTIONS = 'allowed_extensions=ALL,allowed_segment_extensions=ALL,extension_picky=0,seg_max_retry=3,http_persistent=1,max_reload=20'
+STALL_OPTIONS = ('cache-pause-wait=2.5', 'network-timeout=20')
 BACK_BUFFER_SIZE = '128MiB'
 
 
@@ -988,6 +1025,9 @@ def quick_probe_feed(feed):
     try:
         if feed.kind == 'sf':
             url, headers = resolve_streamfree(feed, timeout=4)
+        elif feed.kind == 'pitsport':
+            temporary_relay = relay.Relay()
+            url, headers = relaying_pitsport(feed, temporary_relay, timeout=4)
         elif feed.kind == 'direct':
             url, headers = feed.url, feed.headers
         elif feed.kind == 'candidate':
@@ -1236,9 +1276,7 @@ class App:
         else:
             def order(feed):
                 status = self.manual_status.get(id(feed), self.auto_checks.get(id(feed)))
-                group = 0 if status == 'OK' else 2 if self.failed_check(feed) else 1
-                height = self.auto_heights.get(id(feed)) or listed_height(feed)
-                return (group, smoothness(self.auto_speeds.get(id(feed))), -height)
+                return source_rank(feed, status, self.auto_heights.get(id(feed)), self.auto_speeds.get(id(feed)))
             feeds.sort(key=order)
         return feeds
 
@@ -1296,7 +1334,7 @@ class App:
 
     def failed_check(self, feed):
         status = self.manual_status.get(id(feed), self.auto_checks.get(id(feed)))
-        return status == 'Failed' or isinstance(status, str) and status.startswith('HTTP ')
+        return failed_source_check(status)
 
     def search_rows(self, width=None):
         """Build compact display rows, keeping headings out of keyboard selection."""
@@ -1551,8 +1589,10 @@ class App:
             self.footer(actions)
         elif self.mode == 'channels':
             shown = self.visible_channels()
+            series = sum(1 for channel in shown if channel.group == 'shows')
             self.put(2, 1, f'{len(shown)} channels match "{self.channel_filter}"  ·  f changes it' if self.channel_filter else
-                     f'Sports and news first, {len(shown)} channels in all  ·  f finds a channel', curses.A_DIM)
+                     (f'{series} show episodes, then {len(shown)-series} live channels  ·  f finds a channel' if series else
+                      f'Sports and news first, {len(shown)} channels in all  ·  f finds a channel'), curses.A_DIM)
             actions = CHANNEL_ACTIONS
             rows = max(1, h-7-len(self.action_lines(actions)))
             start = max(0, self.ci-rows+1)
@@ -2389,7 +2429,7 @@ class App:
             if entry.speed is not None: self.auto_speeds[id(feed)] = entry.speed
         # Check every source the app can sample, so dead ones drop out and the smooth ones rise.
         room = max(0, AUTO_CHECKS_PER_SCREEN - self.auto_started)
-        sampled = ('sf', 'direct', 'candidate', 'ppv') if self.ppv_ready() else ('sf', 'direct', 'candidate')
+        sampled = self.sampleable_kinds()
         chosen = [feed for feed in unchecked if feed.kind in sampled][:min(AUTO_CHECKS_PER_DIRECTORY, room)]
         self.auto_started += len(chosen)
         for feed in chosen:
@@ -2409,8 +2449,7 @@ class App:
             if generation != self.feed_generation: continue
             height = speed = None
             try:
-                # PPV goes through the local helper, which only this app's state can start.
-                result = grading.inspect_stream(*self.resolve_feed(feed), quick=True) if feed.kind == 'ppv' else quick_probe_feed(feed)
+                result = self.auto_probe(feed)
                 status = 'OK' if result else 'n/a'
                 if isinstance(result, dict): height, speed = result.get('height'), result.get('speed')
             except urllib.error.HTTPError as exc:
@@ -2418,6 +2457,12 @@ class App:
             except Exception:
                 status = 'Failed'
             if not self.closed.is_set(): self.auto_queue.put((generation, feed, status, height, speed))
+
+    def sampleable_kinds(self):
+        return ('sf', 'direct', 'candidate', 'ppv') if self.ppv_ready() else ('sf', 'direct', 'candidate')
+
+    def auto_probe(self, feed):
+        return grading.inspect_stream(*self.resolve_feed(feed), quick=True) if feed.kind == 'ppv' else quick_probe_feed(feed)
 
     def poll_auto_checks(self):
         if self.auto_queue.empty(): return False
@@ -2531,7 +2576,7 @@ class App:
     def get_relay(self):
         with self.resource_lock:
             if self.closed.is_set(): raise DependencyError('The app is closing.')
-            if self.relay is None: self.relay = relay.Relay()
+            if self.relay is None: self.relay = relay.Relay(resolver=RESOLVER)
             return self.relay
 
     def hide_feed(self, feed):
@@ -2540,6 +2585,8 @@ class App:
 
     def resolve_feed(self, feed):
         url, headers = feed.url, feed.headers
+        if feed.kind == 'pitsport':
+            return relaying_pitsport(feed, self.get_relay())
         if feed.kind == 'candidate':
             found = providers.extract_player(feed.url, referer=feed.metadata.get('referer'))
             if found['kind'] == 'sf':
@@ -2563,15 +2610,16 @@ class App:
                 try:
                     url, headers = resolve_streamfree(feed)
                     manifest = check_playlist(url, headers)
-                    wrapped = streamfree_wraps_segments(url, manifest, headers)
+                    streamfree_wraps_segments(url, manifest, headers)
                     break
                 except urllib.error.HTTPError as exc:
                     if exc.code != 403 or attempt: raise
-            if wrapped:
-                url = self.get_relay().add_streamfree(url, headers['Referer'],
-                                                      lambda: resolve_streamfree(feed), manifest)
-                check_playlist(url)
-                return url, {}
+            # StreamFree's playlist itself carries a short-lived signature, so keep it behind
+            # the relay even when its segments are plain transport streams, to refresh it.
+            url = self.get_relay().add_streamfree(url, headers['Referer'],
+                                                  lambda: resolve_streamfree(feed), manifest)
+            check_playlist(url)
+            return url, {}
         if feed.kind == 'ppv':
             self.ensure_helper()
             with self.ppv_lock:
@@ -2797,7 +2845,7 @@ class App:
         self.action_current = (serial, generation, feed, action)
         self.action_inflight.add(serial)
         self.message = f'{"Opening" if action == "play" else "Inspecting"} {feed.source}; Esc cancels.'
-        backups = self.backup_candidates(feed) if action == 'play' else []
+        backups = self.backup_candidates(feed, limit=4) if action == 'play' else []
         context = self.feed_context
         prepare_rewind = action == 'play' and context == 'live' and self.rewind_enabled()
         def worker():
@@ -2858,7 +2906,7 @@ class App:
         if isinstance(result, ResolvedFallback): result = result.resolved
         if isinstance(result, RewindPlayback): result.relay.discard_merged(result.url)
 
-    def backup_candidates(self, feed):
+    def backup_candidates(self, feed, limit=2):
         """Other live sources for the same broadcast side, reachable ones first."""
         if not self.dual_stream or self.feed_context not in ('live', 'tv') or feed.kind == 'web': return []
         def rank(item):
@@ -2870,7 +2918,7 @@ class App:
                    and item.kind != 'web' and item.url != feed.url
                    and (feed.side == 'unknown' or item.side in (feed.side, 'unknown'))]
         options.sort(key=rank)
-        return options[:2]
+        return options[:limit]
 
     def merge_backup(self, url, headers, pending, budget=10, grace=3, primary_height=None, backup_heights=None):
         """Serve the selected source with the backup that lines up with it best.
@@ -2894,17 +2942,25 @@ class App:
              or (listed_height(futures[future]) if hasattr(futures[future], 'label') else 0) or None)
             for future in found
         ]
-        relay = self.get_relay()
+        max_sources = max(2, len(sources))
         try:
+            relay = self.get_relay()
             if any(heights):
-                try: merged, usable = relay.add_merged(sources, heights=heights)
-                except TypeError: merged, usable = relay.add_merged(sources)
+                try: merged, usable = relay.add_merged(sources, heights=heights, max_sources=max_sources)
+                except TypeError:
+                    try: merged, usable = relay.add_merged(sources, heights=heights)
+                    except TypeError: merged, usable = relay.add_merged(sources)
             else:
-                merged, usable = relay.add_merged(sources)
+                try: merged, usable = relay.add_merged(sources, max_sources=max_sources)
+                except TypeError: merged, usable = relay.add_merged(sources)
         except (OSError, ValueError, DependencyError): return url, headers
         if not merged or usable < 2: return url, headers
         kept = getattr(relay, 'kept', lambda _: None)(merged) or [0, 1]
-        self.stream_notes[merged] = f' Backup: {futures[found[kept[1] - 1]].source}.'
+        names = [futures[found[idx - 1]].source for idx in kept[1:] if 0 < idx <= len(found)]
+        if len(names) == 1:
+            self.stream_notes[merged] = f' Backup: {names[0]}.'
+        elif names:
+            self.stream_notes[merged] = f' Backups: {", ".join(names)}.'
         return merged, {}
 
     def fallback_from_pending(self, pending, budget=10):

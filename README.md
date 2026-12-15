@@ -164,8 +164,9 @@ A key that does nothing on the current screen says so on the status line. In sea
 | NTV | Multiple sports and event-specific servers; some channels require the app's local relay. |
 | SportsBite | Direct HLS feeds from matching live events. |
 | RoxieStreams | Plain HLS playlists for NBA, NHL, MLB, NFL, college football and soccer, found from the site's event pages; the stream check measures the picture. |
-| NBA Bite, NBA Monster | Additional NBA directories; individual embedded players are resolved when selected. |
+| NBA Monster | Additional NBA directory; individual embedded players are resolved when selected. |
 | doms9 | Direct feeds from the live-event playlist for NBA games in progress. |
+| Pitsport | Per-game 1080p HLS for the NBA, NFL, MLB and major soccer leagues; the playlist is refreshed on selection and its image-wrapped segments play through the local relay. |
 | Sports add-on | Optional compatible Stremio manifest configured with `a`; results depend on the add-on. |
 
 Sources are listed as Stream 1, Stream 2 and so on, best first; the number also plays it, and the second line names the site and marks the best working one Recommended. A dash for broadcast side or picture means the directory did not provide it. The PICTURE column shows the measured resolution once a check has run, otherwise the one the directory reported. Labels can be wrong. When two sites list the same link it appears once. Sources that do not report live status may still be unavailable.
@@ -177,6 +178,8 @@ If resolution, a test, or mpv playback fails, the source is hidden for the curre
 ### Live TV
 
 Choose Live TV in Home's menu (or press `4`), or start with `./sports-cli --tv`. `./sports-cli --list --tv` prints the main channels and their sources. Sports channels (ESPN, ESPN2, FS1, TNT, NFL Network) are listed first, then news and the major networks, followed by about 3,900 other channels, including about 400 sports channels from around the world. On an NFL Sunday an NFL RedZone row also leads the schedule; it plays when a playlist carries the channel. Press `f` to filter by name, or find a channel from `/` search, then Enter to see its sources. They come from free playlists listed by FMHY ([iptv-org](https://github.com/iptv-org/iptv)'s US, English-language and sports lists, [doms9](https://github.com/doms9/iptv), [TheAriaTV](https://github.com/aria-tv/aria), and the English groups of [Free-TV](https://github.com/Free-TV/IPTV), which lists only legal free channels). Opening a channel checks its sources in the background; the PICTURE column then shows the measured resolution, and the smoothest, highest-resolution working source moves to the top. Free US feeds of a network can all be down at once; CNBC then falls back to its English CNBC World, UK and Asia feeds, which the source label names. Some free streams work only from the US. Channels play like games, including the backup source; AI ad detection stays off for TV.
+
+Series kept as files on the computer lead the list, one row per episode, above the channels. Set `SPORTS_SHOWS_DIR` to their folder (by default `shows` under the app's data directory) and name them the way releases are, such as `All.The.Love.Our.Hearts.Carry.S01E01.Attraction.1080p.mp4`. A subtitle file with the same `S01E01` tag (`.vtt`, `.srt` or `.ass`) is shown over the episode, and a `titles.json` in that folder can give the series and episodes their own names. Episodes play in mpv like any other stream, and the phone page streams them to browsers, including TVs, with seeking and subtitles.
 
 ### Backup sources
 

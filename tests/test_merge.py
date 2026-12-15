@@ -23,6 +23,18 @@ def ts_with_pts(pts):
     return b'\x47\x41\x00\x10' + pes + b'\xff' * (184 - len(pes))
 
 
+def ts_with_pts_dts_pcr(pts, dts, pcr):
+    pcr_bytes = bytes([
+        (pcr >> 25) & 0xff, (pcr >> 17) & 0xff, (pcr >> 9) & 0xff,
+        (pcr >> 1) & 0xff, ((pcr & 1) << 7) | 0x7e, 0,
+    ])
+    af = bytes([7, 0x10]) + pcr_bytes
+    pes = (b'\x00\x00\x01\xe0\x00\x00\x80\xc0\x0a'
+           + merge._encode_pes_ts(pts, 3) + merge._encode_pes_ts(dts, 1))
+    packet = b'\x47\x41\x00\x30' + af + pes
+    return packet + b'\xff' * (188 - len(packet))
+
+
 class MergeTest(unittest.TestCase):
     def test_parses_media_playlists_and_rejects_features_it_cannot_splice(self):
         parsed = playlist('a_', 10, 12)
@@ -830,6 +842,173 @@ class MergedEncryptionTest(unittest.TestCase):
                 self.assertIn('#EXT-X-MAP', manifest)
         finally:
             server.close()
+
+
+class MultiSourceAndRebaseTest(unittest.TestCase):
+    def test_rebase_ts_shifts_pts_dts_and_pcr_and_wraps_33bit(self):
+        pts0 = merge.PTS_MOD - 90000
+        dts0 = merge.PTS_MOD - 93000
+        pcr0 = merge.PTS_MOD - 96000
+        pkt1 = ts_with_pts_dts_pcr(pts0, dts0, pcr0)
+        pkt2 = ts_with_pts_dts_pcr((pts0 + 180000) % merge.PTS_MOD, (dts0 + 180000) % merge.PTS_MOD, (pcr0 + 180000) % merge.PTS_MOD)
+        seg = pkt1 + pkt2
+        self.assertEqual(merge.ts_timestamp_bounds(seg), (dts0, (pts0 + 180000) % merge.PTS_MOD))
+        delta = 450000
+        rebased = merge.rebase_ts(seg, delta)
+        self.assertEqual(merge.first_pts(rebased), (pts0 + delta) % merge.PTS_MOD)
+        self.assertEqual(merge._decode_pes_ts(rebased, 26), (dts0 + delta) % merge.PTS_MOD)
+        b0, b1, b2, b3, b4 = rebased[6:11]
+        got_pcr = (b0 << 25) | (b1 << 17) | (b2 << 9) | (b3 << 1) | (b4 >> 7)
+        self.assertEqual(got_pcr, (pcr0 + delta) % merge.PTS_MOD)
+        self.assertEqual(b4 & 0x7e, 0x7e)
+
+    def test_merged_rebases_timestamps_across_different_encoder_switch(self):
+        server = relay.Relay()
+        self.addCleanup(server.close)
+        state = {'down': False, 'newest': 6}
+        def fetch(url, *args, **kwargs):
+            if 'primary' in url and state['down']: raise relay.urllib.error.URLError('down')
+            name = 'a' if 'primary' in url else 'b'
+            if url.endswith('.m3u8'):
+                return ('\n'.join(['#EXTM3U', '#EXT-X-TARGETDURATION:2', '#EXT-X-MEDIA-SEQUENCE:0'] +
+                                  [f'#EXTINF:2,\n{name}{n:03d}.ts' for n in range(state['newest'])]) + '\n').encode()
+            n = int(url[-6:-3])
+            # Primary starts around 100s, backup around 50,000s (unrelated clock).
+            base = 100 * 90000 if name == 'a' else 50000 * 90000
+            p0 = base + n * 180000
+            return ts_with_pts_dts_pcr(p0, p0, p0) + ts_with_pts_dts_pcr(p0 + 90000, p0 + 90000, p0 + 90000)
+        with patch.object(relay, '_download', side_effect=fetch), patch.object(relay.Merged, 'start'):
+            server.add_merged([('https://primary.example/live.m3u8', {}),
+                               ('https://backup.example/live.m3u8', {})])
+            session = next(iter(server.merged.values()))
+            session.pump()
+            state.update(down=True, newest=8)
+            for idx in (0, 1):
+                try: session.load(idx)
+                except relay.urllib.error.URLError: session.sources[idx]['failures'] += 1
+            session.sources[0]['failures'] = 2
+            self.assertTrue(session.switch('down'))
+            session.pump()
+        # Upstream raw clock for backup is tracked on timeline.end_pts, while served bytes are rebased continuously.
+        self.assertGreater(session.timeline.end_pts, 40000 * 90000)
+        pts_chain = [merge.first_pts(session.segment(str(k))) for k in range(len(session.timeline.entries))]
+        for earlier, later in zip(pts_chain, pts_chain[1:]):
+            diff = merge.pts_seconds(later, earlier)
+            self.assertGreater(diff, 0.5)
+            self.assertLess(diff, 3.0)
+
+    def test_merged_aggregates_multiple_backups_and_fails_over_through_pool(self):
+        server = relay.Relay()
+        self.addCleanup(server.close)
+        down = set()
+        def fetch(url, *args, **kwargs):
+            host = url.split('/')[2]
+            if host in down: raise relay.urllib.error.URLError('down')
+            if url.endswith('.m3u8'):
+                return ('\n'.join(['#EXTM3U', '#EXT-X-TARGETDURATION:2', '#EXT-X-MEDIA-SEQUENCE:0'] +
+                                  [f'#EXTINF:2,\n{host}-seg-{n:03d}.ts' for n in range(10)]) + '\n').encode()
+            n = int(url[-6:-3])
+            offset = {'s0': 0, 's1': 1000, 's2': 2000, 's3': 3000}[host]
+            return ts_with_pts((offset + n * 2) * 90000)
+        sources = [(f'https://s{i}/live.m3u8', {}) for i in range(4)]
+        with patch.object(relay, '_download', side_effect=fetch), patch.object(relay.Merged, 'start'):
+            url, usable = server.add_merged(sources, max_sources=4)
+            session = next(iter(server.merged.values()))
+            self.assertEqual((usable, server.kept(url)), (4, [0, 1, 2, 3]))
+            session.pump()
+            down.add('s0')
+            session.sources[0]['failures'] = 2
+            self.assertTrue(session.switch('s0 failed'))
+            self.assertEqual(session.active, 1)
+            session.pump()
+            down.add('s1')
+            session.sources[1]['failures'] = 2
+            self.assertTrue(session.switch('s1 failed'))
+            self.assertEqual(session.active, 2)
+            session.pump()
+        self.assertEqual(session.timeline.last_source, 2)
+
+    def test_merged_mirror_commit_uses_mirror_index_and_keys(self):
+        server = relay.Relay()
+        self.addCleanup(server.close)
+        def fetch(url, *args, **kwargs):
+            if url.endswith('key.bin'): return b'k' * 16
+            if url.endswith('.m3u8'):
+                seq = 0 if 'primary' in url else 50
+                key = 'p-key.bin' if 'primary' in url else 'm-key.bin'
+                return ('#EXTM3U\n#EXT-X-TARGETDURATION:2\n'
+                        f'#EXT-X-MEDIA-SEQUENCE:{seq}\n'
+                        f'#EXT-X-KEY:METHOD=AES-128,URI="{key}"\n' +
+                        ''.join(f'#EXTINF:2,\nseg-{n:03d}.ts\n' for n in range(8))).encode()
+            if 'primary' in url: raise TimeoutError('timed out')
+            return ts_with_pts(int(url[-6:-3]) * 180000)
+        with patch.object(relay, '_download', side_effect=fetch), patch.object(relay.Merged, 'start'):
+            server.add_merged([('https://primary.example/live.m3u8', {}),
+                               ('https://mirror.example/live.m3u8', {})])
+            session = next(iter(server.merged.values()))
+            session.pump()
+        self.assertEqual(session.active, 1)
+        self.assertEqual(session.timeline.last_source, 1)
+        self.assertEqual(session.timeline.entries[-1][4], session.sources[1]['key_url'])
+
+    def test_media_rejects_truncated_transport_stream(self):
+        with self.assertRaises(ValueError):
+            relay._media(b'\x47' + b'\x00' * 100)
+        with self.assertRaises(ValueError):
+            relay._media(b'\x47' + b'\x00' * 187 + b'\x00' + b'\x00' * 187)
+        valid_two = ts_with_pts(90000) + ts_with_pts(180000)
+        self.assertEqual(relay._media(valid_two + b'\x00'), valid_two)
+
+    def test_trim_to_keyframe_drops_leading_non_idr_packets_and_keeps_pat_pmt(self):
+        def pes_pkt(pid, stream_id, pts, payload):
+            pes = bytes([0x00, 0x00, 0x01, stream_id, 0x00, 0x00, 0x80, 0x80, 0x05]) + merge._encode_pes_ts(pts, 2) + payload
+            pkt = bytes([0x47, 0x40 | ((pid >> 8) & 0x1f), pid & 0xff, 0x10]) + pes
+            return pkt + b'\xff' * (188 - len(pkt))
+
+        # PAT mapping program 1 -> PMT PID 0x1000
+        pat_sec = b'\x00\xb0\x0d\x00\x01\xc1\x00\x00\x00\x01\xf0\x00' + b'\x00\x00\x00\x00'
+        pat = b'\x47\x40\x00\x10\x00' + pat_sec + b'\xff' * (188 - 5 - len(pat_sec))
+        non_idr = pes_pkt(0x0100, 0xe0, 100 * 90000, b'\x00\x00\x01\x09\xf0\x00\x00\x01\x01')
+        old_aud = pes_pkt(0x0101, 0xc0, 100 * 90000, b'\xff\xf1\x50\x80')
+        idr_vid = pes_pkt(0x0100, 0xe0, 101 * 90000, b'\x00\x00\x01\x67\x42\x00\x00\x01\x65')
+        new_aud = pes_pkt(0x0101, 0xc0, 101 * 90000, b'\xff\xf1\x50\x80')
+
+        mid_gop = pat + non_idr + old_aud + idr_vid + new_aud
+        self.assertEqual(merge.trim_to_keyframe(mid_gop), pat + idr_vid + new_aud)
+        already_aligned = pat + idr_vid + new_aud
+        self.assertEqual(merge.trim_to_keyframe(already_aligned), already_aligned)
+
+    def test_fetch_resolver_retries_transient_502(self):
+        import http.server, threading
+        attempts = []
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_GET(self):
+                attempts.append(self.path)
+                if len(attempts) == 1:
+                    self.send_response(502); self.send_header('Content-Length', '3'); self.end_headers(); self.wfile.write(b'bad')
+                    return
+                self.send_response(200); self.send_header('Content-Length', '2'); self.end_headers(); self.wfile.write(b'ok')
+        srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f'http://127.0.0.1:{srv.server_port}'
+        try:
+            self.assertEqual(relay.fetch_resolver(base + '/api/hls?url=x', base, {}, attempts=2), b'ok')
+            self.assertEqual(len(attempts), 2)
+        finally:
+            srv.shutdown(); srv.server_close()
+
+    def test_load_tolerates_minor_segment_duration_overshoot(self):
+        server = relay.Relay()
+        self.addCleanup(server.close)
+        def fetch(url, *args, **kwargs):
+            if 'primary' in url:
+                return b'#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\na0.ts\n'
+            return b'#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.99,\nb0.ts\n'
+        with patch.object(relay, '_download', side_effect=fetch), patch.object(relay.Merged, 'start'):
+            _, usable = server.add_merged([('https://primary.example/live.m3u8', {}),
+                                           ('https://backup.example/live.m3u8', {})])
+        self.assertEqual(usable, 2)
 
 
 if __name__ == '__main__':

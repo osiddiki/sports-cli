@@ -8,6 +8,7 @@ import socket
 import subprocess
 import threading
 import unittest
+import urllib.parse
 from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -319,6 +320,14 @@ class ListingTests(unittest.TestCase):
         self.assertEqual(sum(not row['hidden'] for row in rows), web.MIN_VISIBLE)
         self.assertTrue(all(row['failed'] for row in rows[2:]))
 
+    def test_source_check_state_and_listed_resolution_are_available_to_the_phone(self):
+        listing = web.Listing([app.Feed('S', 'One | 540p'), app.Feed('S', 'Two | 1080p')])
+        listing.checks[1] = ('checking', None, None)
+        rows = listing.rows()
+        self.assertEqual([row['i'] for row in rows], [1, 0])
+        self.assertTrue(rows[0]['checking'])
+        self.assertFalse(rows[1]['checking'])
+
 
 class PhoneHTTPTests(unittest.TestCase):
     def _serve(self, **patches):
@@ -427,6 +436,7 @@ function makeElement(id) {
     play() { this.paused = false; return Promise.resolve(); },
     pause() { this.paused = true; this.emit('pause'); },
     load() { this.paused = true; this.emit('pause'); },
+    getAttribute(name) { return this[name]; },
     removeAttribute() {},
     canPlayType() { return ''; },
   };
@@ -497,6 +507,7 @@ class FakeHls {
 
 const sandbox = {
   document: {
+    addEventListener() {},
     getElementById: id => elements[id],
     createElement: () => ({ remove() {} }),
     head: { append(s) { sandbox.window.Hls = FakeHls; s.onload(); } },
@@ -569,6 +580,23 @@ vm.runInContext(pageScript, sandbox);
   await p1;
   assert.strictEqual(hlsInstances.length, countBefore + 1, 'stale play session must not create an Hls player');
   assert.strictEqual(hlsInstances[hlsInstances.length - 1].url, '/secret/p/second.m3u8');
+  sandbox.stop();
+
+  sandbox.navigator.userAgent = 'iPhone Safari/18';
+  elements.video.canPlayType = () => 'maybe';
+  let opens = 0;
+  sandbox.fetch = async () => ({ok: true, json: async () => ({url: '/secret/p/native-' + (++opens) + '.m3u8'})});
+  await sandbox.play('league=nba&game=1', 0, btn);
+  elements.video.emit('playing');
+  elements.video.emit('waiting');
+  assert.strictEqual(runNextTimer(), true, 'native video without progress must have a stall timer');
+  assert.strictEqual(runNextTimer(), true, 'native stalls must schedule a recovery');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.strictEqual(opens, 2, 'native recovery must ask the server for a fresh stream URL');
+  assert.strictEqual(elements.video.src, '/secret/p/native-2.m3u8');
+  elements.video.emit('playing');
+  elements.video.pause();
+  assert.strictEqual(timers.size, 0, 'native user pause must cancel recovery');
   console.log('OK');
 })().catch(err => { console.error(err); process.exit(1); });
 '''
@@ -593,6 +621,43 @@ class WebFeatureParityTests(unittest.TestCase):
             rows = w.game_list('nba', '2026-12-05')
         self.assertEqual(seen, [(dt.date(2026, 12, 5), 'nba')])
         self.assertEqual(rows[0]['title'], 'Lakers at Celtics')
+
+    def test_game_link_loads_sources_without_opening_the_schedule_first(self):
+        import datetime as dt
+        w = self.make_web()
+        game = SimpleNamespace(id='1', title='Lakers at Celtics', state='live',
+                               start=dt.datetime(2026, 12, 5, 20, 0), broadcasts=['ESPN'])
+        feed = app.Feed('PPV', 'Home', url='https://example.com/player', kind='ppv')
+        with patch.object(app, 'get_games', return_value=[game]) as schedule, \
+             patch.object(app, 'fetch_feeds', return_value=([feed], [])), \
+             patch.object(w.player, 'ppv_ready', return_value=False):
+            rows = w.listing({'league': 'nba', 'game': '1', 'day': '2026-12-05'}).rows()
+        schedule.assert_called_once_with(dt.date(2026, 12, 5), 'nba')
+        self.assertEqual([row['name'] for row in rows], ['PPV / Home'])
+
+    def test_ppv_checks_update_the_mobile_ranking(self):
+        w = self.make_web()
+        w.games['nba', '1'] = object()
+        feed = app.Feed('PPV', 'Home', url='https://example.com/player', kind='ppv')
+        other = app.Feed('Other', 'Home | 2160p', url='https://example.com/listing', kind='web')
+        result_ready = threading.Event()
+
+        def inspect(*args, **kwargs):
+            self.assertTrue(result_ready.wait(3))
+            return {'height': 1080, 'speed': 3}
+
+        with patch.object(app, 'fetch_feeds', return_value=([other, feed], [])), \
+             patch.object(w.player, 'ppv_ready', return_value=True), \
+             patch.object(w.player, 'resolve_feed', return_value=('http://127.0.0.1:38765/fixture.m3u8', {})), \
+             patch.object(app.grading, 'inspect_stream', side_effect=inspect):
+            listing = w.listing({'league': 'nba', 'game': '1'})
+            try:
+                self.assertTrue(listing.rows()[0]['checking'])
+            finally:
+                result_ready.set()
+            w.checks.shutdown(wait=True)
+        row = listing.rows()[0]
+        self.assertEqual((row['name'], row['status'], row['quality']), ('PPV / Home', 'Smooth', '1080p'))
 
     def test_replays_and_replay_listing_disable_backups(self):
         w = self.make_web()
@@ -631,6 +696,102 @@ class WebFeatureParityTests(unittest.TestCase):
             out = w.play({'channel': 'ESPN', 'i': '0', 'backup': '0'})
         merge_mock.assert_not_called()
         self.assertEqual(out['url'], '/tok/p/abc.m3u8')
+
+    def test_play_uses_the_matching_backup_when_the_selected_source_fails(self):
+        w = self.make_web()
+        primary = app.Feed('Primary', 'Home', side='home', url='https://a.example/main.m3u8', kind='direct')
+        away = app.Feed('Away', 'Away', side='away', url='https://b.example/away.m3u8', kind='direct')
+        backup = app.Feed('Backup', 'Home', side='home', url='https://c.example/backup.m3u8', kind='direct')
+        listing = w.listings['c:ESPN'] = web.Listing([primary, away, backup])
+
+        def resolve(feed):
+            if feed is primary:
+                raise OSError('Live source went offline')
+            return feed.url, {}
+
+        with patch.object(w.player, 'resolve_feed', side_effect=resolve), \
+             patch.object(providers, 'public_url', return_value=True):
+            result = w.play({'channel': 'ESPN', 'i': '0'})
+        key = result['url'].rsplit('/', 1)[1].split('.')[0]
+        self.assertEqual(w.proxied[key][0], backup.url)
+        self.assertTrue(listing.failed(0))
+        self.assertIn('Fallback: Backup', result['note'])
+
+    def test_play_recovers_a_stalled_stream_with_a_matching_backup(self):
+        w = self.make_web()
+        feeds = [app.Feed('Home', 'Primary', side='home', url='https://a.example/main.m3u8', kind='direct'),
+                 app.Feed('Away', 'Alternate', side='away', url='https://b.example/away.m3u8', kind='direct'),
+                 app.Feed('Backup', 'Alternate', side='home', url='https://c.example/backup.m3u8', kind='direct')]
+        w.listings['c:ESPN'] = web.Listing(feeds)
+        with patch.object(w.player, 'resolve_feed', side_effect=lambda feed: (feed.url, {})) as resolve, \
+             patch.object(providers, 'public_url', return_value=True):
+            result = w.play({'channel': 'ESPN', 'i': '0', 'recover': '1'})
+        resolve.assert_called_once_with(feeds[2])
+        self.assertEqual(result['note'], 'Reconnected with Backup.')
+
+    def test_phone_relay_continues_with_a_ppv_backup_when_primary_segments_fail(self):
+        def wrapped(path):
+            return '/api/hls?' + urllib.parse.urlencode({'url': 'https://fixture.example' + path})
+
+        class Helper(http.server.BaseHTTPRequestHandler):
+            newest = 5
+            primary_down = False
+            backup_segments = []
+
+            def log_message(self, *args): pass
+
+            def do_GET(self):
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                path = urllib.parse.urlsplit(query['url'][0]).path
+                if path.endswith('.m3u8'):
+                    duration = 2 if path.startswith('/primary/') else 3
+                    directory = path.rsplit('/', 1)[0]
+                    playlist = ['#EXTM3U', f'#EXT-X-TARGETDURATION:{duration}', '#EXT-X-MEDIA-SEQUENCE:0']
+                    playlist += [f'#EXTINF:{duration},\n{wrapped(f"{directory}/{n}.ts")}' for n in range(self.newest + 1)]
+                    body = ('\n'.join(playlist) + '\n').encode()
+                elif path.startswith('/primary/'):
+                    if self.primary_down:
+                        self.send_error(503)
+                        return
+                    body = b'\x47' + b'p' * 187
+                else:
+                    self.backup_segments.append(path)
+                    body = b'\x47' + b'b' * 187
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        helper = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Helper)
+        self.addCleanup(helper.server_close)
+        threading.Thread(target=helper.serve_forever, daemon=True).start()
+        self.addCleanup(helper.shutdown)
+        base = f'http://127.0.0.1:{helper.server_port}'
+        primary, backup = (app.Feed(name, 'Home', side='home', url=base + wrapped(f'/{name}/live.m3u8'), kind='ppv')
+                           for name in ('primary', 'backup'))
+        w = self.make_web()
+        w.listings['c:ESPN'] = web.Listing([primary, backup])
+        with patch.object(app, 'RESOLVER', base), \
+             patch.object(w.player, 'resolve_feed', side_effect=lambda feed: (feed.url, {})), \
+             patch.object(relay.Merged, 'start'):
+            playback = w.play({'channel': 'ESPN', 'i': '0'})
+            self.assertEqual(playback['note'], 'Backup: backup.')
+            session = next(iter(w.player.relay.merged.values()))
+            session.pump()
+            key = playback['url'].rsplit('/', 1)[1].split('.')[0]
+            initial, _ = w.proxy(key)
+            Helper.primary_down = True
+            Helper.newest = 8
+            session.load(0)
+            session.load(1)
+            session.pump()
+            playlist, _ = w.proxy(key)
+            last = playlist.decode().splitlines()[-1]
+            segment, mime = w.proxy(last.rsplit('/', 1)[1].split('.')[0])
+        self.assertEqual((segment, mime), (b'\x47' + b'b' * 187, 'video/mp2t'))
+        self.assertIn('/backup/6.ts', Helper.backup_segments)
+        self.assertIn(b'#EXT-X-TARGETDURATION:3\n', initial)
+        self.assertIn(b'#EXT-X-TARGETDURATION:3\n', playlist)
 
 
 if __name__ == '__main__':

@@ -8,7 +8,7 @@ import urllib.request
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple, Optional
 
-from . import providers
+from . import providers, shows
 
 class Playlist(NamedTuple):
     provider: str
@@ -71,6 +71,7 @@ class Source:
     kind: str                      # 'direct' plays as is; 'candidate' is a player page resolved on selection
     headers: tuple = ()            # (name, value) pairs required by the stream
     referer: str = ''
+    subs: str = ''                 # subtitle file kept beside an episode on disk
 
 
 @dataclass
@@ -78,6 +79,7 @@ class Channel:
     name: str
     sources: list = field(default_factory=list)
     featured: bool = False
+    group: str = 'live'          # 'shows' for episodes kept on disk, 'live' for a channel
 
 
 @functools.lru_cache(maxsize=32768)
@@ -129,8 +131,20 @@ def fetch_text(url, timeout=15):
     return data.decode('utf-8', 'replace')
 
 
+def show_channels():
+    """Episodes of series kept on disk, each its own row at the top of Live TV."""
+    found = []
+    for show in shows.catalog():
+        for episode in show.sorted:
+            label = 'episode, English subtitles' if episode.subtitle else 'episode'
+            found.append(Channel(episode.label,
+                                 [Source('shows', label, str(episode.path), 'file', subs=str(episode.subtitle or ''))],
+                                 featured=True, group='shows'))
+    return found
+
+
 def directory():
-    """Return (channels, errors); featured channels first, then everything else by name."""
+    """Return (channels, errors); episodes and featured channels first, then everything else by name."""
     def playlist(entry): return iptv_channels(fetch_text(entry.url), entry.provider, entry.only, entry.groups)
     found, errors = [], []
     with concurrent.futures.ThreadPoolExecutor(len(PLAYLISTS)) as pool:
@@ -138,7 +152,7 @@ def directory():
         for name, future in jobs:
             try: found.extend(future.result())
             except Exception as exc: errors.append(f'{name}: {type(exc).__name__}')  # noqa: BLE001
-    return group(found), errors
+    return show_channels() + group(found), errors
 
 
 def group(found):

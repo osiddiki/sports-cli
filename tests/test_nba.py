@@ -142,7 +142,7 @@ https://stream.example/non-event.m3u8
                 return {'streams':[{'streams':[{'name':'Lakers vs Clippers', 'starts_at':int(self.start.timestamp()),
                     'iframe':'https://example.com/embed/game', 'source_tag':'Home'}]}]}
             raise OSError('unavailable')
-        with patch.object(nba, 'request', side_effect=fetch), patch.object(nba, 'monster_feeds', return_value=[]), patch.object(nba, 'directory_feeds', return_value=[]), patch.object(nba, 'ntv_feeds', return_value=[]), patch.object(nba, 'roxie_feeds', return_value=[]), patch.object(nba, 'sportsbite_feeds', return_value=[]):
+        with patch.object(nba, 'request', side_effect=fetch), patch.object(nba, 'monster_feeds', return_value=[]), patch.object(nba, 'ntv_feeds', return_value=[]), patch.object(nba, 'roxie_feeds', return_value=[]), patch.object(nba, 'sportsbite_feeds', return_value=[]):
             feeds, errors = nba.fetch_feeds(self.game, {})
         self.assertEqual(len(feeds), 1)
         self.assertTrue(errors[0].startswith('StreamFree:'))
@@ -154,7 +154,7 @@ https://stream.example/non-event.m3u8
             return {'streams': {}}
         monster = [nba.Feed('NBA Monster', 'Server 1', url='https://monster.example/1.m3u8', kind='direct')]
         with patch.object(nba, 'request', side_effect=fetch), patch.object(nba, 'monster_feeds', return_value=monster), \
-                patch.object(nba, 'directory_feeds', return_value=[]), patch.object(nba, 'ntv_feeds', return_value=[]), \
+                patch.object(nba, 'ntv_feeds', return_value=[]), \
                 patch.object(nba, 'roxie_feeds', return_value=[]), patch.object(nba, 'sportsbite_feeds', return_value=[]):
             feeds, errors = nba.fetch_feeds(self.game, {})
         self.assertEqual([feed.source for feed in feeds], ['NBA Monster'])
@@ -172,7 +172,7 @@ https://stream.example/non-event.m3u8
             if '/get-stream-key/' in url:
                 return {'server_name':'cdn'}
             raise AssertionError(url)
-        page = 'const _0x = {"1080p":{"_t":"fresh","_e":123,"_n":"nonce"}};'
+        page = 'const _0x = {"1080p":{"_t":"fresh","_e":123,"_s":"sig","_sa":"sig2"}};'
         with patch.object(nba, 'request', side_effect=fake_request), patch.object(nba, 'request_text', return_value=page):
             feed, = nba.sf_feeds(listing, self.game)
             self.assertEqual(feed.label, 'Source 2 | 1080p | live')
@@ -180,6 +180,8 @@ https://stream.example/non-event.m3u8
             url, headers = nba.resolve_streamfree(feed)
         self.assertTrue(url.startswith(f'{base}/live-cdn/{key}1080p2/index.m3u8?'))
         self.assertIn('_t=fresh', url)
+        self.assertIn('_s=sig', url)
+        self.assertIn('_sa=sig2', url)
         self.assertEqual(headers['Referer'], f'{base}/embed/basketball/{key}1080p2')
 
     def test_streamfree_fetches_page_and_stream_key_at_once(self):
@@ -213,19 +215,6 @@ https://stream.example/non-event.m3u8
         with patch.object(nba, 'request', return_value=objects):
             self.assertEqual([f.label for f in nba.sf_feeds(listing,self.game)], ['Source 1 | 1080p | live'])
 
-    def test_directory_matches_event_and_skips_other_matchups(self):
-        card = f'<a class="card" href="/game/1"><span data-cd="{int(self.start.timestamp())}">Live</span><span>LA Clippers</span><span>Los Angeles Lakers</span></a>'
-        def row(name, url, channel):
-            return '<tr>' + ''.join(f'<td class="{cls}"><a href="{url}">{text}</a></td>' for cls,text in [('', 'x'),('who',name),('','Gold'),('','HD'),('','English'),('','2'),('',channel)]) + '</tr>'
-        table = row('OK','https://example.com/lakers-vs-clippers/','Spectrum SportsNet USA') + row('Wrong','https://example.com/lakers-vs-celtics/','Other')
-        def fetch(url, *args, **kwargs):
-            return (card if url == providers.NBABITE + '/' else table, url)
-        with patch.object(providers, 'fetch_html', side_effect=fetch):
-            results=providers.nbabite_entries(self.game, nba.title_matches)
-        self.assertEqual([r['name'] for r in results], ['OK'])
-        self.game.broadcasts=['Spectrum Sports Net (Away)']
-        self.assertEqual(nba.channel_side(results[0]['channel'], self.game), 'away')
-
     def test_roxiestreams_matches_the_event_and_builds_playlist_urls(self):
         listing = ('<table><tr><td><a href="/nba-streams-5">Denver Nuggets vs Memphis Grizzlies</a></td></tr>'
                    '<tr><td><a href="/nba-streams-6">\n  Los Angeles Lakers vs LA Clippers\n </a></td></tr></table>')
@@ -258,7 +247,7 @@ https://stream.example/non-event.m3u8
 
     def test_sportsbite_builds_plain_playlists_from_embed_links(self):
         self.assertEqual(providers.sportsbite_stream_url('https://sportsbite.org/selfhost/embed/s-1234abcd'),
-                         'https://sportsbite.org/selfhost/play/s-1234abcd')
+                         'https://sportsbite.org/selfhost/embed/s-1234abcd')
         self.assertEqual(providers.sportsbite_stream_url('https://sportsbite.org/247-embed/embed/espn2mx?emb=101'),
                          'https://sportsbite.org/247/espn2mx')
         self.assertEqual(providers.sportsbite_stream_url('https://example.com/other'), '')
@@ -277,7 +266,7 @@ https://stream.example/non-event.m3u8
         with patch.object(providers, 'fetch_json', return_value=data) as fetch:
             entries = providers.sportsbite_entries(self.game, nba.title_matches)
         self.assertEqual([(e['name'], e['group'], e['url']) for e in entries], [
-            ('Lakers vs Clippers', 'hd', 'https://sportsbite.org/selfhost/play/s-aaaaaaaa'),
+            ('Lakers vs Clippers', 'hd', 'https://sportsbite.org/selfhost/embed/s-aaaaaaaa'),
             ('ESPN', 'backup', 'https://sportsbite.org/247/espn2mx')])
         self.assertEqual(fetch.call_args[0][0], providers.SPORTSBITE + '/api/forestgump/matches')
 
@@ -303,11 +292,80 @@ https://stream.example/non-event.m3u8
 
     def test_sportsbite_feeds_carry_the_headers_the_host_checks(self):
         entries = [{'name':'Lakers vs Clippers', 'quality':'FHD', 'group':'hd',
-                    'url':'https://sportsbite.org/selfhost/play/s-aaaaaaaa'}]
+                    'url':'https://sportsbite.org/selfhost/embed/s-aaaaaaaa'}]
         with patch.object(providers, 'sportsbite_entries', return_value=entries):
             feed, = nba.sportsbite_feeds(self.game)
-        self.assertEqual((feed.source, feed.kind, feed.url), ('SportsBite', 'direct', entries[0]['url']))
-        self.assertEqual(feed.headers, {'Referer':providers.SPORTSBITE+'/', 'Origin':providers.SPORTSBITE})
+        self.assertEqual((feed.source, feed.kind, feed.url), ('SportsBite', 'candidate', entries[0]['url']))
+        self.assertEqual(feed.headers, {})
+
+    def test_pitsport_matches_the_program_and_deduplicates_embeds(self):
+        competitions = {'data':[{'competitionId':7, 'slug':'nba'}]}
+        programs = {'data':[
+            {'programId':10, 'titleText':'Los Angeles Lakers at LA Clippers', 'sessionStart':int(self.start.timestamp())},
+            {'programId':11, 'titleText':'Lakers at Bulls', 'sessionStart':int(self.start.timestamp())},
+            {'programId':12, 'titleText':'Los Angeles Lakers at LA Clippers',
+             'sessionStart':int(self.start.timestamp())+2*86400}]}
+        play = {'data':{'videos':[
+            {'embedUrl':'https://embdlol.st/embed/abc', 'label':' Main '},
+            {'embedUrl':'https://embdlol.st/embed/abc'},
+            {'embedUrl':'not-a-url'}]}}
+        def fetch(url, *args, **kwargs):
+            if url.endswith('/competitions'): return competitions
+            if url.endswith('/play'): return play
+            return programs
+        with patch.object(providers, 'fetch_json', side_effect=fetch) as call:
+            entries = providers.pitsport_entries(self.game, nba.title_matches)
+        self.assertEqual([(e['name'], e['url']) for e in entries],
+                         [('Main', 'https://embdlol.st/embed/abc')])
+        self.assertIn('/api/v1/competitions/7/programs', call.call_args_list[1].args[0])
+        self.assertIn('/api/v1/programs/10/play', call.call_args_list[2].args[0])
+
+    def test_pitsport_skips_leagues_it_does_not_list(self):
+        game = replace(self.game, league='nhl')
+        with patch.object(providers, 'fetch_json') as fetch:
+            self.assertEqual(providers.pitsport_entries(game, nba.title_matches), [])
+        fetch.assert_not_called()
+
+    def test_pitsport_feeds_are_resolved_on_selection(self):
+        entries = [{'name':'Main feed', 'url':'https://embdlol.st/embed/abc', 'origin':'https://embdlol.st'}]
+        with patch.object(providers, 'pitsport_entries', return_value=entries):
+            feed, = nba.pitsport_feeds(self.game)
+        self.assertEqual((feed.source, feed.kind, feed.url), ('Pitsport', 'pitsport', entries[0]['url']))
+        self.assertEqual(feed.headers, {})
+
+    def test_retired_nba_bite_is_no_longer_listed(self):
+        self.assertNotIn('NBA Bite', [name for name, _ in nba.feed_tasks(self.game, {})])
+        self.assertFalse(hasattr(nba, 'directory_feeds'))
+
+    def test_pitsport_task_is_added_for_listed_leagues_only(self):
+        nba_game = replace(self.game, league='nba')
+        nfl_game = replace(self.game, league='nfl')
+        nhl_game = replace(self.game, league='nhl')
+        self.assertIn('Pitsport', [name for name, _ in nba.feed_tasks(nba_game, {})])
+        self.assertIn('Pitsport', [name for name, _ in nba.feed_tasks(nfl_game, {})])
+        self.assertNotIn('Pitsport', [name for name, _ in nba.feed_tasks(nhl_game, {})])
+
+    def test_pitsport_stream_resolves_the_highest_variant_and_renews(self):
+        watch = [{'url':'https://cdn.example/master.m3u8', 'token':'one'},
+                 {'url':'https://cdn.example/fresh.m3u8', 'token':'two'}]
+        variants = {'https://cdn.example/master.m3u8':'https://cdn.example/media.m3u8',
+                    'https://cdn.example/fresh.m3u8':'https://cdn.example/media2.m3u8'}
+        with patch.object(providers, 'embed_watch', side_effect=watch) as embed, \
+             patch.object(providers, 'media_variant', side_effect=lambda url, headers, **kw: variants[url]):
+            media, headers, renew = providers.pitsport_stream('https://embdlol.st/embed/abc')
+            self.assertEqual(media, 'https://cdn.example/media.m3u8')
+            self.assertEqual(headers['Referer'], 'https://embdlol.st/embed/abc')
+            self.assertEqual(renew()[0], 'https://cdn.example/media2.m3u8')
+        self.assertEqual(embed.call_args_list[1].args[0], 'https://embdlol.st/embed/abc')
+
+    def test_relaying_pitsport_puts_wrapped_segments_behind_the_relay(self):
+        feed = nba.Feed('Pitsport', 'Main feed', url='https://embdlol.st/embed/abc', kind='pitsport')
+        relay_instance = SimpleNamespace(add_streamfree=lambda url, referer, renew, manifest: 'http://127.0.0.1/playlist/x.m3u8')
+        headers = {'Referer':'https://embdlol.st/embed/abc'}
+        with patch.object(nba, 'resolve_pitsport', return_value=('https://cdn.example/media.m3u8', headers, lambda: ('x', {}))), \
+             patch.object(nba, 'check_playlist', return_value='#EXTM3U\n#EXTINF:4,\nseg.png\n'), \
+             patch.object(nba, 'streamfree_wraps_segments', return_value=True):
+            self.assertEqual(nba.relaying_pitsport(feed, relay_instance), ('http://127.0.0.1/playlist/x.m3u8', {}))
 
     def test_candidate_follows_iframes_and_finds_tokenized_player(self):
         pages = {
@@ -356,6 +414,32 @@ https://stream.example/non-event.m3u8
         ihdr=struct.pack('>IIBBBBB',len(rgb)//3,1,8,2,0,0,0)
         png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',ihdr)+chunk(b'IDAT',zlib.compress(b'\x00'+rgb))+chunk(b'IEND',b'')
         self.assertEqual(relay.unwrap_segment(png),ts)
+
+    def test_relay_tls_context_tells_servers_http11(self):
+        with patch.object(relay.ssl.SSLContext, 'set_alpn_protocols') as alpn:
+            relay._Pool()._context()
+        alpn.assert_called_once_with(['http/1.1'])
+
+    def test_kwp1_pixel_wrapped_transport_stream(self):
+        ts = (b'\x47' + b'\x00'*187) * 4
+        rgb = b'KWP1' + struct.pack('>I', len(ts)) + ts
+        rgb += b'\x00' * (-len(rgb) % 3)
+        def chunk(kind, value):
+            return struct.pack('>I',len(value)) + kind + value + struct.pack('>I',zlib.crc32(kind+value))
+        ihdr = struct.pack('>IIBBBBB',len(rgb)//3,1,8,2,0,0,0)
+        png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR',ihdr) + chunk(b'IDAT',zlib.compress(b'\x00'+rgb)) + chunk(b'IEND',b'')
+        self.assertEqual(relay.unwrap_segment(png), ts)
+        manifest = '#EXTM3U\n#EXTINF:4,\nsegment.png\n'
+        opener = SimpleNamespace(open=lambda *a, **kw: io.BytesIO(png))
+        with patch.object(nba.urllib.request, 'build_opener', return_value=opener):
+            self.assertTrue(nba.streamfree_wraps_segments('https://example.com/live.m3u8', manifest, {}))
+        bad = b'KWP1' + struct.pack('>I', 999999) + b'not enough'
+        rgb = bad + b'\x00' * (-len(bad) % 3)
+        ihdr = struct.pack('>IIBBBBB',len(rgb)//3,1,8,2,0,0,0)
+        png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR',ihdr) + chunk(b'IDAT',zlib.compress(b'\x00'+rgb)) + chunk(b'IEND',b'')
+        opener = SimpleNamespace(open=lambda *a, **kw: io.BytesIO(png))
+        with patch.object(nba.urllib.request, 'build_opener', return_value=opener):
+            self.assertFalse(nba.streamfree_wraps_segments('https://example.com/live.m3u8', manifest, {}))
 
     def test_streamfree_png_chunk_is_unwrapped_and_relayed(self):
         ts = (b'\x47' + b'\x00'*187) * 3
@@ -1142,6 +1226,58 @@ https://stream.example/non-event.m3u8
         self.assertGreaterEqual(fast, 2)  # a local server delivers six seconds of video far faster than real time
         self.assertLess(slow, 1)          # half a second to deliver a fifth of a second of video: playback would stall
         self.assertEqual((nba.smoothness(fast), nba.smoothness(slow)), (0, 2))
+
+    def test_grading_estimates_speed_without_content_length_or_bandwidth(self):
+        segment = b'\x47' + b'\x00' * 99_999
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_GET(self):
+                if self.path.endswith('.m3u8'):
+                    body = b'#EXTM3U\n#EXTINF:4.0,\nchunked.ts\n'
+                    self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+                    return
+                self.send_response(200); self.send_header('Connection', 'close'); self.end_headers()
+                self.wfile.write(segment)
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        base = f'http://127.0.0.1:{server.server_port}'
+        try:
+            with patch.object(grading.shutil, 'which', return_value=None):
+                speed = grading.inspect_stream(base + '/index.m3u8', quick=True)['speed']
+        finally:
+            server.shutdown(); server.server_close(); thread.join()
+        self.assertIsNotNone(speed)
+        self.assertGreater(speed, 1.0)
+
+    def test_grading_estimates_speed_from_ts_timestamps_when_chunked_exceeds_probe_cap(self):
+        from sportscli import merge
+        def ts_pkt(pts):
+            p = bytes([0x21 | ((pts >> 29) & 0x0e), (pts >> 22) & 0xff, 0x01 | ((pts >> 14) & 0xfe),
+                       (pts >> 7) & 0xff, 0x01 | ((pts << 1) & 0xfe)])
+            pes = b'\x00\x00\x01\xe0\x00\x00\x80\x80\x05' + p
+            return b'\x47\x41\x00\x10' + pes + b'\xff' * (184 - len(pes))
+        # Exceed 512 KiB quick probe cap, with timestamps spanning 2.0 s across the probed prefix.
+        padding = b'\x47\x01\x00\x10' + b'\xff' * 184
+        segment = ts_pkt(100 * 90000) + padding * 2000 + ts_pkt(102 * 90000) + padding * 1000
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_GET(self):
+                if self.path.endswith('.m3u8'):
+                    body = b'#EXTM3U\n#EXTINF:4.0,\nchunked.ts\n'
+                    self.send_response(200); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+                    return
+                self.send_response(200); self.send_header('Connection', 'close'); self.end_headers()
+                self.wfile.write(segment)
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        base = f'http://127.0.0.1:{server.server_port}'
+        try:
+            with patch.object(grading.shutil, 'which', return_value=None):
+                speed = grading.inspect_stream(base + '/index.m3u8', quick=True)['speed']
+        finally:
+            server.shutdown(); server.server_close(); thread.join()
+        self.assertIsNotNone(speed)
+        self.assertGreater(speed, 1.0)
 
 if __name__ == '__main__':
     unittest.main()

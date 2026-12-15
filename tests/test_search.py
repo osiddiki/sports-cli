@@ -322,11 +322,11 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(app.feeds, [feed])
 
     def test_stream_rows_distinguish_listed_and_measured_quality(self):
-        feed = nba.Feed('NBA Bite', 'sportylive.xyz | Spectrum SportsNet | HD | English',
+        feed = nba.Feed('NBA Monster', 'sportylive.xyz | Spectrum SportsNet | HD | English',
                         side='away', kind='candidate')
         view = nba.describe_feed(feed, {}, 'checking')
         self.assertEqual((view.name,view.side,view.quality,view.check),
-                         ('NBA Bite / sportylive.xyz','AWAY','HD','Checking…'))
+                         ('NBA Monster / sportylive.xyz','AWAY','HD','Checking…'))
         self.assertIn('Spectrum SportsNet',view.detail)
         view = nba.describe_feed(feed, {'checks':[True,True,True],'height':720}, 'OK')
         self.assertEqual(view.quality,'720p')

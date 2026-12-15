@@ -16,16 +16,12 @@ class Unsupported(ValueError):
 
 
 class Segment:
-    __slots__ = ('seq', 'url', 'duration', 'pdt', 'discontinuity')
+    __slots__ = ('seq', 'url', 'duration', 'pdt', 'discontinuity', 'name')
 
     def __init__(self, seq, url, duration, pdt=None, discontinuity=False):
         self.seq, self.url, self.duration = seq, url, duration
         self.pdt, self.discontinuity = pdt, discontinuity
-
-    @property
-    def name(self):
-        # Re-hosted copies of one upstream usually keep segment file names.
-        return urllib.parse.urlsplit(self.url).path.rsplit('/', 1)[-1]
+        self.name = urllib.parse.urlsplit(url).path.rsplit('/', 1)[-1]
 
 
 class Playlist:
@@ -140,6 +136,24 @@ def parse_media(text, base):
     return Playlist(target, segments, endlist, key, init)
 
 
+PTS_MOD = 1 << 33
+
+
+def _decode_pes_ts(buf, offset):
+    return (((buf[offset] >> 1) & 7) << 30 | buf[offset + 1] << 22
+            | (buf[offset + 2] >> 1) << 15 | buf[offset + 3] << 7 | buf[offset + 4] >> 1)
+
+
+def _encode_pes_ts(value, prefix):
+    return bytes([
+        (prefix << 4) | (((value >> 30) & 7) << 1) | 1,
+        (value >> 22) & 0xff,
+        (((value >> 15) & 0x7f) << 1) | 1,
+        (value >> 7) & 0xff,
+        ((value & 0x7f) << 1) | 1,
+    ])
+
+
 def first_pts(data):
     """First presentation timestamp (90 kHz) in a transport stream, preferring video."""
     audio = None
@@ -149,8 +163,7 @@ def first_pts(data):
         if data[pos + 3] & 0x20: start += 1 + data[pos + 4]
         pes = data[start:pos + 188]
         if len(pes) < 14 or pes[:3] != b'\x00\x00\x01' or not pes[7] & 0x80: continue
-        p = pes[9:14]
-        pts = ((p[0] >> 1) & 7) << 30 | p[1] << 22 | (p[2] >> 1) << 15 | p[3] << 7 | p[4] >> 1
+        pts = _decode_pes_ts(pes, 9)
         if 0xE0 <= pes[3] <= 0xEF: return pts
         if audio is None and 0xC0 <= pes[3] <= 0xDF: audio = pts
     return audio
@@ -158,9 +171,170 @@ def first_pts(data):
 
 def pts_seconds(later, earlier):
     """Signed difference between two 33-bit timestamps, in seconds."""
-    difference = (later - earlier) % (1 << 33)
-    if difference >= 1 << 32: difference -= 1 << 33
+    difference = (later - earlier) % PTS_MOD
+    if difference >= 1 << 32: difference -= PTS_MOD
     return difference / 90000
+
+
+def ts_timestamp_bounds(data):
+    """Return (min_ts, max_ts) across PES PTS/DTS in an MPEG-TS segment, or (None, None)."""
+    n = len(data)
+    if n < 188 or data[0] != 0x47:
+        return None, None
+    min_ts = max_ts = None
+    pos = 0
+    while pos + 188 <= n:
+        if data[pos] != 0x47:
+            pos += 1
+            continue
+        if data[pos + 1] & 0x40:
+            afc = (data[pos + 3] >> 4) & 3
+            if afc & 1:
+                start = pos + 4 + ((1 + data[pos + 4]) if (afc & 2) else 0)
+                if start + 14 <= pos + 188 and data[start:start + 3] == b'\x00\x00\x01':
+                    flags = data[start + 7]
+                    if flags & 0x80:
+                        timestamps = [_decode_pes_ts(data, start + 9)]
+                        if (flags & 0xC0) == 0xC0 and start + 19 <= pos + 188:
+                            timestamps.append(_decode_pes_ts(data, start + 14))
+                        for ts in timestamps:
+                            if min_ts is None or pts_seconds(min_ts, ts) > 0:
+                                min_ts = ts
+                            if max_ts is None or pts_seconds(ts, max_ts) > 0:
+                                max_ts = ts
+        pos += 188
+    return min_ts, max_ts
+
+
+def rebase_ts(data, delta):
+    """Shift every PES PTS/DTS and adaptation-field PCR in an MPEG-TS segment by delta (mod 2^33)."""
+    delta %= PTS_MOD
+    n = len(data)
+    if delta == 0 or n < 188 or data[0] != 0x47:
+        return data
+    buf = bytearray(data)
+    pos = 0
+    while pos + 188 <= n:
+        if buf[pos] != 0x47:
+            pos += 1
+            continue
+        afc = (buf[pos + 3] >> 4) & 3
+        if afc & 2:
+            af_len = buf[pos + 4]
+            if af_len >= 7 and pos + 12 <= pos + 188 and (buf[pos + 5] & 0x10):
+                b0, b1, b2, b3, b4 = buf[pos + 6:pos + 11]
+                pcr = (((b0 << 25) | (b1 << 17) | (b2 << 9) | (b3 << 1) | (b4 >> 7)) + delta) % PTS_MOD
+                buf[pos + 6] = (pcr >> 25) & 0xff
+                buf[pos + 7] = (pcr >> 17) & 0xff
+                buf[pos + 8] = (pcr >> 9) & 0xff
+                buf[pos + 9] = (pcr >> 1) & 0xff
+                buf[pos + 10] = ((pcr & 1) << 7) | (b4 & 0x7f)
+        if (buf[pos + 1] & 0x40) and (afc & 1):
+            start = pos + 4 + ((1 + buf[pos + 4]) if (afc & 2) else 0)
+            if start + 14 <= pos + 188 and buf[start:start + 3] == b'\x00\x00\x01':
+                flags = buf[start + 7]
+                if flags & 0x80:
+                    pts = (_decode_pes_ts(buf, start + 9) + delta) % PTS_MOD
+                    buf[start + 9:start + 14] = _encode_pes_ts(pts, (buf[start + 9] >> 4) & 0x0f)
+                    if (flags & 0xC0) == 0xC0 and start + 19 <= pos + 188:
+                        dts = (_decode_pes_ts(buf, start + 14) + delta) % PTS_MOD
+                        buf[start + 14:start + 19] = _encode_pes_ts(dts, (buf[start + 14] >> 4) & 0x0f)
+        pos += 188
+    return bytes(buf)
+
+
+def trim_to_keyframe(data):
+    """Trim leading non-IDR video and earlier audio from an MPEG-TS segment, keeping PAT/PMT/SDT."""
+    n = len(data)
+    if n < 188 or data[0] != 0x47:
+        return data
+    psi_pids = {0x0000, 0x0011}
+    video_pid = None
+    first_video_pos = None
+    keyframe_pos = None
+    keyframe_pts = None
+    au_pos = None
+    au_pts = None
+    au_buf = bytearray()
+    pos = 0
+    while pos + 188 <= n:
+        if data[pos] != 0x47:
+            pos += 1
+            continue
+        pid = ((data[pos + 1] & 0x1f) << 8) | data[pos + 2]
+        pusi = bool(data[pos + 1] & 0x40)
+        afc = (data[pos + 3] >> 4) & 3
+        if afc & 1:
+            start = pos + 4 + ((1 + data[pos + 4]) if (afc & 2) else 0)
+            if pid == 0x0000 and pusi and start < pos + 188:
+                sec = start + 1 + data[start]
+                if sec + 8 <= pos + 188 and data[sec] == 0x00:
+                    sec_len = ((data[sec + 1] & 0x0f) << 8) | data[sec + 2]
+                    end = min(pos + 188, sec + 3 + sec_len - 4)
+                    for p in range(sec + 8, end - 3, 4):
+                        prog = (data[p] << 8) | data[p + 1]
+                        if prog != 0:
+                            psi_pids.add(((data[p + 2] & 0x1f) << 8) | data[p + 3])
+            elif pusi and start + 14 <= pos + 188 and data[start:start + 3] == b'\x00\x00\x01':
+                sid = data[start + 3]
+                if 0xE0 <= sid <= 0xEF:
+                    if video_pid is None:
+                        video_pid = pid
+                    if pid == video_pid:
+                        if first_video_pos is None:
+                            first_video_pos = pos
+                        au_pos = pos
+                        au_pts = _decode_pes_ts(data, start + 9) if (data[start + 7] & 0x80) else None
+                        au_buf = bytearray()
+                        hdr = start + 9 + data[start + 8]
+                        if hdr < pos + 188:
+                            au_buf.extend(data[hdr:pos + 188])
+            elif video_pid is not None and pid == video_pid and au_pos is not None and len(au_buf) < 4096:
+                if start < pos + 188:
+                    au_buf.extend(data[start:pos + 188])
+            if au_pos is not None and au_buf:
+                idx = 0
+                while True:
+                    found = au_buf.find(b'\x00\x00\x01', idx)
+                    if found < 0 or found + 3 >= len(au_buf):
+                        break
+                    if (au_buf[found + 3] & 0x1f) in (5, 7):
+                        keyframe_pos = au_pos
+                        keyframe_pts = au_pts
+                        break
+                    idx = found + 3
+                if keyframe_pos is not None:
+                    break
+        pos += 188
+    if keyframe_pos is None or keyframe_pos == first_video_pos:
+        return data
+    out = bytearray()
+    keep_audio = False
+    pos = 0
+    while pos + 188 <= keyframe_pos:
+        if data[pos] != 0x47:
+            pos += 1
+            continue
+        pid = ((data[pos + 1] & 0x1f) << 8) | data[pos + 2]
+        if pid in psi_pids:
+            out.extend(data[pos:pos + 188])
+        elif pid != video_pid:
+            pusi = bool(data[pos + 1] & 0x40)
+            afc = (data[pos + 3] >> 4) & 3
+            if pusi and (afc & 1):
+                start = pos + 4 + ((1 + data[pos + 4]) if (afc & 2) else 0)
+                if start + 14 <= pos + 188 and data[start:start + 3] == b'\x00\x00\x01' and (data[start + 7] & 0x80):
+                    if keyframe_pts is not None:
+                        audio_pts = _decode_pes_ts(data, start + 9)
+                        keep_audio = pts_seconds(keyframe_pts, audio_pts) <= 0.02
+                    else:
+                        keep_audio = False
+            if keep_audio:
+                out.extend(data[pos:pos + 188])
+        pos += 188
+    tail_end = keyframe_pos + ((n - keyframe_pos) // 188) * 188
+    out.extend(data[keyframe_pos:tail_end])
+    return bytes(out) if out else data
 
 
 def realign(segments, position, measured, expected, tolerance=.5):
@@ -186,6 +360,7 @@ class Timeline:
 
     def __init__(self, window=8, keep=24, start=3):
         self.window, self.keep, self.start = window, keep, start
+        self.target = None
         self.entries = []          # (output sequence, key, duration, discontinuity)
         self.next_seq = 0
         self.dropped_discontinuities = 0
@@ -296,8 +471,9 @@ class Timeline:
         shown = self.entries[-self.window:]
         if not shown: raise ValueError('no verified segments yet')
         hidden = self.entries[:len(self.entries) - len(shown)]
+        target = self.target or max(1, math.ceil(max(e[2] for e in shown)))
         lines = ['#EXTM3U', '#EXT-X-VERSION:3',
-                 f'#EXT-X-TARGETDURATION:{max(1, math.ceil(max(e[2] for e in shown)))}',
+                 f'#EXT-X-TARGETDURATION:{target}',
                  f'#EXT-X-MEDIA-SEQUENCE:{shown[0][0]}',
                  f'#EXT-X-DISCONTINUITY-SEQUENCE:{self.dropped_discontinuities + sum(e[3] for e in hidden)}']
         if shown[0][4]:

@@ -39,7 +39,7 @@ def start(kinds, loads):
         if kind == 'unreadable': raise OSError('segment down')
         return ts_with_pts((CLOCKS[kind] if number else PRIMARY_CLOCK) * 90000)
     # Merged alone: starting the relay's local server for each of 1,884 cases would take minutes.
-    session = relay.Merged(SimpleNamespace(base='http://127.0.0.1:0'), 'model',
+    session = relay.Merged(SimpleNamespace(base='http://127.0.0.1:0', resolver=None), 'model',
                            [('https://primary/live.m3u8', {})] + [(f'https://b{n}/live.m3u8', {}) for n in range(1, len(kinds) + 1)])
     try:
         with patch.object(relay, '_download', side_effect=fetch):
