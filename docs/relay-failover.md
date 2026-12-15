@@ -24,17 +24,15 @@ back to the live edge. `tests/test_relay_model.py` replays these paths on the re
 
 `Merged.steer()` makes every switch decision. Besides a stalled source, it leaves one whose last two
 segments each took longer to download than they last: the playlist still advances, so the source looks
-healthy, but the player's buffer drains. Once the chosen source's playlist has been healthy for 30 s,
-the relay can return from a backup on the same transport-stream clock. A source marked slow has a
-five-minute cooldown on that fast path.
+healthy, but the player's buffer drains. Failover is sticky: once playback has moved to a backup it
+stays there unless that backup fails, because a primary that recovers and falls behind again would
+bounce the viewer between two encoders at different times.
 
-Background probing (`Merged.verified_return()`) lets the relay return cleanly without waiting on the
-cooldown: it finds the original feed's next segment by shared segment name, program date, or
-transport-stream timestamp, downloads it while the backup keeps playing, and switches back if it
-arrives faster than real time with headroom. When a backup is lower resolution than the primary and
-comes from a different encoder, the relay still probes the primary using the observed clock offset
-from the original switch so playback does not stay stuck on lower quality.
-The model's `Return` action represents the already-downloaded segment as an immediate commit.
+The only automatic return is to a source that is provably on the same timeline: shared segment names,
+or transport-stream timestamps that matched (`Merged.exact`) when the backup took over. Even then both
+feeds must stay healthy for `RETURN_AFTER` (90 s), and the session returns at most `MAX_RETURNS` (1)
+time. A different encoder is never automatically returned to; failover back to the chosen source still
+happens if the active backup fails. The model's `Return` action represents such a same-timeline return.
 
 On a live NBA game (2026-11-04, StreamFree 1080p with its 540p copy as backup), a source made slower than
 real time used to stall mpv about 10 s in 75 s with no switch, and a 15 s outage left playback on 540p for
@@ -87,11 +85,15 @@ segment names, and StreamFree with NBA Monster, which share every segment name 4
 pairs differ by hundreds to tens of thousands of seconds, so a backup picked at random usually
 falls in the "other encoder" rows.
 
-So the app no longer takes the first backup that resolves. `App.merge_backup` waits up to 3 s after
-the first one for the rest, hands every candidate to `Relay.add_merged`, and `Merged.prepare` keeps
-the one that lines up with the primary (shared segment names, program dates within 30 s, or
-transport-stream clocks within 90 s), else the first. The last row above shows the effect: before
-this, the drill took the other-encoder source and replayed 1.2 s.
+So the app does not simply take the first backup that resolves. `App.merge_backup` bounds backup
+resolution (`budget=1.5`, `grace=0.4`), hands every resolved candidate to `Relay.add_merged`, and
+`Merged.prepare` starts on the chosen source as soon as its playlist loads. Backups get
+`PREPARE_WAIT` (1 s) to load their playlists; any that miss it join in the background while the
+primary plays. Ranking backups by clock reads only a bounded prefix of each newest segment
+(`PROBE_BYTES`, 128 KiB, `PROBE_WAIT` 0.5 s) and runs in the background once every resolved source fits
+in `max_sources`. The one that lines up with the primary (shared segment names, program dates within
+30 s, or transport-stream clocks within 90 s) is preferred, else the first. If the selected source's
+playlist cannot load, the first working resolved backup is promoted to the main source.
 
 ## How the relay moves between states
 

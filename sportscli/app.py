@@ -2297,7 +2297,7 @@ class App:
         if self.channels_loading: return
         self.channels_loading = True; self.message = 'Loading live TV channels...'
         def worker():
-            try: result = tv.directory()
+            try: result = tv.fast_directory()
             except Exception as exc: result = ([], [type(exc).__name__])
             self.channel_queue.put(result)
         threading.Thread(target=worker, daemon=True).start()
@@ -2920,11 +2920,12 @@ class App:
         options.sort(key=rank)
         return options[:limit]
 
-    def merge_backup(self, url, headers, pending, budget=10, grace=3, primary_height=None, backup_heights=None):
-        """Serve the selected source with the backup that lines up with it best.
+    def merge_backup(self, url, headers, pending, budget=1.5, grace=0.4, primary_height=None, backup_heights=None):
+        """Serve the selected source with backups that join as it plays.
 
-        Waits for the first backup to resolve, then a short grace for the rest, so a source from the
-        same encoder is not passed over for one that merely answered sooner."""
+        Backups get a short wait to resolve; the merged session starts as soon as the primary's
+        playlist loads and slower ones join in the background. If the selected source's playlist
+        cannot load, the first working resolved backup becomes the main source."""
         futures = {future: backup for future, backup in pending}
         order, found, remaining, deadline = [future for future, _ in pending], [], set(futures), time.monotonic() + budget
         while remaining and time.monotonic() < deadline:
@@ -2936,31 +2937,51 @@ class App:
                 found.append(future)
         if not found: return url, headers
         found.sort(key=order.index)
-        sources = [(url, headers)] + [future.result() for future in found]
+        primary_key = (url, tuple(sorted(headers.items())))
+        unique, seen = [], set()
+        for future in found:
+            backup_url, backup_headers = future.result()
+            key = (backup_url, tuple(sorted(backup_headers.items())))
+            if key == primary_key or key in seen: continue
+            seen.add(key); unique.append(future)
+        found = unique
+        if not found: return url, headers
+        names = [futures[future].source for future in found]
+        resolved = [future.result() for future in found]
         heights = [primary_height or None] + [
             ((backup_heights.get(id(futures[future])) if backup_heights else self.auto_heights.get(id(futures[future])))
              or (listed_height(futures[future]) if hasattr(futures[future], 'label') else 0) or None)
             for future in found
         ]
-        max_sources = max(2, len(sources))
-        try:
-            relay = self.get_relay()
-            if any(heights):
-                try: merged, usable = relay.add_merged(sources, heights=heights, max_sources=max_sources)
-                except TypeError:
-                    try: merged, usable = relay.add_merged(sources, heights=heights)
-                    except TypeError: merged, usable = relay.add_merged(sources)
-            else:
-                try: merged, usable = relay.add_merged(sources, max_sources=max_sources)
-                except TypeError: merged, usable = relay.add_merged(sources)
+        try: relay = self.get_relay()
         except (OSError, ValueError, DependencyError): return url, headers
-        if not merged or usable < 2: return url, headers
+        def start(sources, source_heights):
+            max_sources = max(2, len(sources))
+            try:
+                if any(source_heights):
+                    try: return relay.add_merged(sources, minimum=1, heights=source_heights, max_sources=max_sources)
+                    except TypeError:
+                        try: return relay.add_merged(sources, heights=source_heights)
+                        except TypeError: return relay.add_merged(sources)
+                try: return relay.add_merged(sources, minimum=1, max_sources=max_sources)
+                except TypeError: return relay.add_merged(sources)
+            except (OSError, ValueError, DependencyError): return None, 0
+        merged, usable = start([(url, headers)] + resolved, heights)
+        offset = None
+        if not merged:
+            for first in range(len(resolved)):
+                merged, usable = start(resolved[first:], heights[first + 1:])
+                if merged: offset = first; break
+        if not merged: return url, headers
         kept = getattr(relay, 'kept', lambda _: None)(merged) or [0, 1]
-        names = [futures[found[idx - 1]].source for idx in kept[1:] if 0 < idx <= len(found)]
-        if len(names) == 1:
-            self.stream_notes[merged] = f' Backup: {names[0]}.'
-        elif names:
-            self.stream_notes[merged] = f' Backups: {", ".join(names)}.'
+        if offset is None:
+            backups = [names[index - 1] for index in kept[1:] if 0 < index <= len(names)]
+            note = (f' Backup: {backups[0]}.' if len(backups) == 1 else
+                    f' Backups: {", ".join(backups)}.' if backups else '')
+        else:
+            backups = [names[offset + index] for index in kept[1:] if offset + index < len(names)]
+            note = f' Fallback: {names[offset]}.' + (f' Backups: {", ".join(backups)}.' if backups else '')
+        if note: self.stream_notes[merged] = note
         return merged, {}
 
     def fallback_from_pending(self, pending, budget=10):
@@ -3586,9 +3607,10 @@ def main():
         return webauth.cli_set_password(CONFIG.parent)
     if args.web:
         from . import web
+        tv.warm()
         return web.serve(config, host=args.web_host, port=args.web_port)
     if args.list and args.tv:
-        channels, errors = tv.directory()
+        channels, errors = tv.fast_directory()
         for channel in channels:
             if channel.featured or len(channels) <= 50:
                 print(f'{channel.name}: ' + ', '.join(f'{source.provider} {source.label}' for source in channel.sources))
@@ -3618,6 +3640,7 @@ def main():
         print('An interactive terminal is required; use --list for plain output.', file=sys.stderr); return 2
     try:
         def run_ui(screen):
+            tv.warm()
             app = App(screen, config, ad_mute_enabled=args.ad_mute, ai_ad_mute_enabled=args.ai_ad_mute,
                       ai_ad_observe_enabled=args.ai_ad_observe, rewind_available=True)
             app.record_dir = args.record

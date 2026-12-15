@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import concurrent.futures
 import functools
+import json
+import os
 import re
+import threading
+import time
 import urllib.request
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple, Optional
@@ -143,8 +147,49 @@ def show_channels():
     return found
 
 
+CACHE_TTL = 1800      # the directory on disk is served at once and refreshed after this
+_STATE = {'channels': None, 'when': 0.0, 'errors': [], 'done': None}
+_LOCK = threading.Lock()
+
+
+def cache_path():
+    base = os.environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache')
+    return os.path.join(base, 'sports-live', 'channels.json')
+
+
+def _save(channels):
+    rows = [{'name': channel.name, 'featured': channel.featured, 'group': channel.group,
+             'sources': [{'provider': source.provider, 'label': source.label, 'url': source.url,
+                          'kind': source.kind, 'headers': [list(header) for header in source.headers],
+                          'referer': source.referer, 'subs': source.subs} for source in channel.sources]}
+            for channel in channels if channel.group != 'shows']
+    path = cache_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temporary = path + '.tmp'
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle: json.dump({'channels': rows}, handle)
+        os.replace(temporary, path)
+    except OSError:
+        pass
+
+
+def _load():
+    try:
+        with open(cache_path(), encoding='utf-8') as handle: rows = json.load(handle).get('channels', [])
+        channels = [Channel(row['name'],
+                            [Source(item['provider'], item['label'], item['url'], item['kind'],
+                                    tuple(tuple(header) for header in item.get('headers', ())),
+                                    item.get('referer', ''), item.get('subs', '')) for item in row['sources']],
+                            bool(row.get('featured')), row.get('group', 'live'))
+                    for row in rows]
+        return channels or None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def directory():
-    """Return (channels, errors); episodes and featured channels first, then everything else by name."""
+    """Fetch every playlist afresh and keep the result for fast_directory."""
     def playlist(entry): return iptv_channels(fetch_text(entry.url), entry.provider, entry.only, entry.groups)
     found, errors = [], []
     with concurrent.futures.ThreadPoolExecutor(len(PLAYLISTS)) as pool:
@@ -152,7 +197,51 @@ def directory():
         for name, future in jobs:
             try: found.extend(future.result())
             except Exception as exc: errors.append(f'{name}: {type(exc).__name__}')  # noqa: BLE001
-    return show_channels() + group(found), errors
+    live = group(found)
+    with _LOCK: _STATE.update(channels=live, when=time.monotonic(), errors=errors)
+    _save(live)
+    return show_channels() + live, errors
+
+
+def _refresh():
+    with _LOCK:
+        if _STATE['done'] is not None and not _STATE['done'].is_set(): return
+        done = _STATE['done'] = threading.Event()
+    def work():
+        try: directory()
+        finally: done.set()
+    threading.Thread(target=work, daemon=True).start()
+
+
+def fast_directory():
+    """Return (channels, errors) without waiting on the network when a copy is known.
+
+    A stale copy is served while a background refresh fetches the playlists, so
+    opening Live TV is instant; the first run with no cache waits for one fetch.
+    """
+    with _LOCK:
+        channels, when, errors, done = _STATE['channels'], _STATE['when'], list(_STATE['errors']), _STATE['done']
+        stale = channels is None or time.monotonic() - when > CACHE_TTL
+    if channels is None:
+        channels = _load()
+        if channels is not None:
+            with _LOCK: _STATE.update(channels=channels, when=time.monotonic())
+    if channels is None:
+        if done is not None and not done.is_set(): done.wait(10)
+        with _LOCK: channels, errors = _STATE['channels'], list(_STATE['errors'])
+        if channels is None: channels, errors = directory()
+    elif stale:
+        _refresh()
+    return show_channels() + channels, errors
+
+
+def warm():
+    """Start a background refresh so the first page load finds the directory."""
+    with _LOCK:
+        if _STATE['channels'] is not None and time.monotonic() - _STATE['when'] <= CACHE_TTL: return
+        done = _STATE['done']
+        if done is not None and not done.is_set(): return
+    _refresh()
 
 
 def group(found):

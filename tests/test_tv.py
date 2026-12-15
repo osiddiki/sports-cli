@@ -123,7 +123,8 @@ class TvModeTests(unittest.TestCase):
         app = nba.App(None, {})
         app.mode = 'games'
         channels = [tv.Channel('CNN', [object()], True), tv.Channel('Fox News', [object()], True)]
-        with patch.object(tv, 'directory', return_value=(channels, ['iptv-org: URLError'])):
+        with patch.object(tv, 'fast_directory', return_value=(channels, ['iptv-org: URLError'])), \
+                patch.object(tv, 'directory', return_value=(channels, ['iptv-org: URLError'])):
             app.open_section('tv')
             app.channel_queue.put(app.channel_queue.get(timeout=2))
             self.assertTrue(app.poll_channels())
@@ -177,7 +178,8 @@ class TvModeTests(unittest.TestCase):
         app.league, app.mode, app.all_games, app.feed_workers = 'nfl', 'games', [game], [object()]
         app.day = monday; app.apply_search()
         self.assertEqual([g.title for g in app.games], ['Bills at Chiefs'])
-        with patch.object(tv, 'directory', return_value=([redzone], [])):
+        with patch.object(tv, 'fast_directory', return_value=([redzone], [])), \
+                patch.object(tv, 'directory', return_value=([redzone], [])):
             app.day = sunday; app.apply_search()
             self.assertEqual((app.games[0].id, app.games[0].state, app.games[1].title), (nba.REDZONE, 'redzone-live', 'Bills at Chiefs'))
             app.handle_key(10, None)  # Enter while the channel list is still loading

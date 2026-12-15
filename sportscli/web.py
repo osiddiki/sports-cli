@@ -137,6 +137,7 @@ class Web:
         self.lock = threading.Lock()
         self.listings, self.proxied = {}, OrderedDict()
         self.games, self.channels = {}, (0, [])
+        self.game_cache, self.game_threads, self.replay_cache = {}, {}, {}
         self.replay_games = OrderedDict()
         self.team_index = None
         self.checks = concurrent.futures.ThreadPoolExecutor(6)
@@ -153,13 +154,36 @@ class Web:
     def leagues(self):
         return [{'id': key, 'name': value[0]} for key, value in app.LEAGUES.items()]
 
+    GAME_TTL = 20
+
+    def _load_games(self, key, league, day):
+        try: games = app.get_games(day, league)
+        except Exception: games = (self.game_cache.get(key) or (0, []))[1]
+        with self.lock:
+            self.game_cache[key] = (time.monotonic(), games)
+            self.games.update({(league, game.id): game for game in games})
+
+    def games_for(self, league, day, wait=6.0):
+        """A league's games for a day, from a short cache; one request does the ESPN fetch."""
+        key = (league, day.isoformat())
+        with self.lock:
+            entry = self.game_cache.get(key)
+            if entry and time.monotonic() - entry[0] < self.GAME_TTL: return entry[1]
+            worker = self.game_threads.get(key)
+            if worker is None or not worker.is_alive():
+                worker = threading.Thread(target=self._load_games, args=(key, league, day), daemon=True)
+                self.game_threads[key] = worker
+                worker.start()
+        worker.join(wait)
+        with self.lock: entry = self.game_cache.get(key)
+        return entry[1] if entry else []
+
     def game_list(self, league, day_str=None):
         try:
             day = dt.date.fromisoformat(day_str) if day_str else app.default_day()
         except ValueError:
             day = app.default_day()
-        games = app.get_games(day, league)
-        with self.lock: self.games.update({(league, game.id): game for game in games})
+        games = self.games_for(league, day)
         return [{'id': game.id, 'title': game.title, 'state': game.state,
                  'start': game.start.isoformat(), 'tv': ', '.join(game.broadcasts)} for game in games]
 
@@ -167,6 +191,9 @@ class Web:
         return [{'id': key, 'name': value[0]} for key, value in app.LEAGUES.items() if replays.catalogs(key)]
 
     def replays_list(self, league):
+        with self.lock:
+            cached = self.replay_cache.get(league)
+            if cached and time.monotonic() - cached[0] < 120: return cached[1]
         specs = replays.catalogs(league)
         if not specs:
             return []
@@ -185,6 +212,7 @@ class Web:
                     self.replay_games.popitem(last=False)
                 out.append({'id': rid, 'title': game.title, 'day': replays.day_heading(game.date),
                             'count': len(replays.listings_of(game))})
+            self.replay_cache[league] = (time.monotonic(), out)
         return out
 
     def search(self, query_text):
@@ -201,10 +229,7 @@ class Web:
         words = [w.lower() for w in q.split() if len(w) >= 2] or [q.lower()]
 
         def fetch_league(lg):
-            try:
-                return lg, app.get_games(day, lg)
-            except Exception:
-                return lg, []
+            return lg, self.games_for(lg, day, wait=1.2)
 
         games_out = []
         target_leagues = list(plan.leagues) or ['nba', 'nfl', 'nhl']
@@ -237,7 +262,7 @@ class Web:
     def directory(self):
         with self.lock: loaded, channels = self.channels
         if not channels or time.monotonic() - loaded > CHANNEL_TTL:
-            channels, _ = tv.directory()
+            channels, _ = tv.fast_directory()
             with self.lock: self.channels = (time.monotonic(), channels)
         return channels
 
@@ -460,6 +485,12 @@ def serve(config, host='0.0.0.0', port=PORT):
     except OSError as exc:
         print(f'Cannot listen on port {port}: {exc}. Try --web-port with another number.')
         return 2
+    tv.warm()
+    def warm_games():
+        for league in ('nba', 'nfl'):
+            try: web.games_for(league, app.default_day())
+            except Exception: pass
+    threading.Thread(target=warm_games, daemon=True).start()
     print('Sports CLI web is running. Open one of these on your phone:\n')
     for link in links: print(f'  {link}')
     print('\nThe link is the password; share it only with people you trust. Press Ctrl+C to stop.')
@@ -470,14 +501,35 @@ def serve(config, host='0.0.0.0', port=PORT):
     return 0
 
 
-LOGIN = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex"><title>Sign in</title>
-<style>body{font:16px system-ui,sans-serif;background:#111;color:#eee;display:grid;place-items:center;min-height:100vh;margin:0}
-form{display:grid;gap:12px;width:min(320px,86vw)}input,button{font:inherit;padding:12px;border-radius:8px;border:1px solid #444;background:#222;color:#eee}
-button{background:#2a6df4;border:0}.err{color:#ff8080;margin:0}</style></head><body>
-<form method="post" action="/login"><h1>Sports</h1>__NOTE__
-<input type="password" name="password" placeholder="Password" autocomplete="current-password" autofocus required maxlength="256">
-<input type="hidden" name="csrf" value="__CSRF__"><button>Sign in</button></form></body></html>"""
+LOGIN = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex"><meta name="theme-color" content="#0b0d10"><meta name="color-scheme" content="dark">
+<title>Sign in · Sports CLI</title>
+<style>:root{color-scheme:dark;--bg:#0b0d10;--surface:#14171c;--line:rgba(255,255,255,.1);--text:#eef1f5;--muted:#9aa3af;--accent:#6aa6ff;--ease-out:cubic-bezier(.23,1,.32,1)}
+*{box-sizing:border-box}
+html{-webkit-tap-highlight-color:transparent;-webkit-text-size-adjust:100%}
+body{margin:0;min-height:100svh;display:grid;place-items:center;background:radial-gradient(120% 70% at 50% 0%,#151b24 0%,#0b0d10 62%);color:var(--text);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased;padding:max(24px,env(safe-area-inset-top,0px)) max(20px,env(safe-area-inset-right,0px)) max(24px,env(safe-area-inset-bottom,0px)) max(20px,env(safe-area-inset-left,0px))}
+form{width:min(360px,100%);display:grid;gap:14px;padding:26px 22px 22px;background:var(--surface);border:1px solid var(--line);border-radius:20px;box-shadow:0 28px 70px -30px rgba(0,0,0,.85)}
+.mark{width:42px;height:42px;display:grid;place-items:center;border-radius:12px;background:rgba(106,166,255,.14);color:var(--accent);margin-bottom:14px}
+.mark svg{width:22px;height:22px;fill:currentColor}
+h1{font-size:24px;line-height:1.15;letter-spacing:-.02em;margin:0;font-weight:650}
+.lead{margin:5px 0 2px;font-size:14px;line-height:1.45;color:var(--muted)}
+.err{margin:0;padding:10px 12px;border-radius:11px;font-size:14px;line-height:1.4;color:#ffb4b4;background:rgba(255,107,107,.12);border:1px solid rgba(255,107,107,.28)}
+input[type=password]{width:100%;height:48px;padding:0 14px;border-radius:12px;border:1px solid var(--line);background:#0e1116;color:var(--text);font:inherit;font-size:16px;outline:none;transition:border-color 160ms var(--ease-out),box-shadow 160ms var(--ease-out)}
+input[type=password]::placeholder{color:#6b7480}
+input[type=password]:focus{border-color:rgba(106,166,255,.6);box-shadow:0 0 0 3px rgba(106,166,255,.16)}
+button{height:48px;border:0;border-radius:12px;background:var(--accent);color:#07111f;font:inherit;font-size:16px;font-weight:650;cursor:pointer;touch-action:manipulation;-webkit-user-select:none;user-select:none;transition:transform 140ms var(--ease-out),filter 140ms var(--ease-out)}
+button:active{transform:scale(.98);filter:brightness(.94)}
+@media (hover:hover) and (pointer:fine){button:hover{filter:brightness(1.08)}}
+@media (prefers-reduced-motion:reduce){button:active{transform:none}}
+</style></head><body>
+<form method="post" action="/login">
+<span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M8 5.5v13L19 12z"/></svg></span>
+<div><h1>Sports CLI</h1><p class="lead">Enter the password to open the app.</p></div>
+__NOTE__
+<input type="password" name="password" placeholder="Password" aria-label="Password" autocomplete="current-password" autofocus required maxlength="256" enterkeyhint="go">
+<input type="hidden" name="csrf" value="__CSRF__"><button>Sign in</button></form></body></html>
+"""
 
 LOGOUT = """<form method="post" action="/logout" class="logout-form">
 <input type="hidden" name="csrf" value="__CSRF__"><button class="tab">Sign out</button></form>"""
@@ -675,16 +727,23 @@ def start(config, host='0.0.0.0', port=PORT):
             self.send_response(206 if partial else 200)
             self.send_header('Content-Type', kind)
             self.send_header('Accept-Ranges', 'bytes')
-            self.send_header('Cache-Control', 'private, max-age=600')
+            self.send_header('Cache-Control', 'private, max-age=86400' if target.suffix.lower() in ('.mp4', '.m4v', '.webm') else 'private, max-age=600')
             self.send_header('Content-Length', str(max(0, end - start + 1) if size else 0))
             if partial: self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
             for cookie in self.extra: self.send_header('Set-Cookie', cookie)
             self.end_headers()
             remaining = end - start + 1 if size else 0
             with open(target, 'rb') as source:
+                # The kernel copies the file straight to the socket, so a phone
+                # pulling a 2 GB episode does not spend Python time in read/write loops.
+                try:
+                    if remaining and hasattr(self.connection, 'sendfile'):
+                        self.connection.sendfile(source, start, remaining); return
+                except (OSError, AttributeError):
+                    pass
                 source.seek(start)
                 while remaining > 0:
-                    chunk = source.read(min(262144, remaining))
+                    chunk = source.read(min(1048576, remaining))
                     if not chunk: break
                     self.wfile.write(chunk); remaining -= len(chunk)
 
@@ -797,55 +856,204 @@ MANIFEST = json.dumps({'name': 'Sports CLI', 'short_name': 'Sports', 'display': 
 PAGE = r'''<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Sports">
+<meta name="theme-color" content="#0b0d10">
+<meta name="color-scheme" content="dark">
 <link rel="manifest" href="manifest.json">
 <title>Sports CLI</title>
 <style>
-:root{--bg:#0b0d10;--panel:#15191e;--line:#262c33;--text:#e8ecf0;--muted:#8b949e;--accent:#4aa3ff;--good:#3fb950;--warn:#d29922;--bad:#f85149}
-*{box-sizing:border-box}
-a{color:inherit;text-decoration:none}
-body{margin:0;background:var(--bg);color:var(--text);font:16px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
-  padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
-header{position:sticky;top:0;z-index:2;background:rgba(11,13,16,.94);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
-.hdr{max-width:820px;margin:0 auto;padding:10px 16px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-header h1{font-size:17px;margin:0;flex:1;min-width:90px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-button,.tab{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:7px 11px;cursor:pointer;font-size:14px}
-button:hover,.tab:hover{border-color:#3a434d}
-.tab.on{background:var(--accent);border-color:var(--accent);color:#fff}
-.logout-form{margin:0;display:inline-flex}
-#back{display:none}
-main{max-width:820px;margin:0 auto;padding:12px 16px 40px}
-.chips{display:flex;gap:8px;overflow-x:auto;padding-bottom:8px;margin-bottom:8px;scrollbar-width:none}
+:root{color-scheme:dark;--bg:#0b0d10;--surface:#14171c;--surface2:#1c2128;--line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.15);--text:#eef1f5;--muted:#9aa3af;--faint:#6b7480;--accent:#6aa6ff;--accent-soft:rgba(106,166,255,.14);--ok:#5fd08a;--warn:#e6b450;--bad:#ff6b6b;--ease-out:cubic-bezier(.23,1,.32,1)}
+*,*::before,*::after{box-sizing:border-box}
+html{-webkit-tap-highlight-color:transparent;-webkit-text-size-adjust:100%;overscroll-behavior-y:none}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+a{color:inherit;text-decoration:none;touch-action:manipulation;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;touch-action:manipulation;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+svg{display:block}
+h1{margin:0}
+input{font:inherit}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.ico{width:20px;height:20px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.chev{width:18px;height:18px;color:var(--faint)}
+header{position:sticky;top:0;z-index:30;padding-top:env(safe-area-inset-top,0px);background:rgba(11,13,16,.82);backdrop-filter:blur(20px) saturate(160%);-webkit-backdrop-filter:blur(20px) saturate(160%);border-bottom:1px solid rgba(255,255,255,.06)}
+.hdr{max-width:680px;margin:0 auto;display:flex;align-items:center;gap:6px;min-height:54px;padding:8px 16px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+h1#title{flex:1;min-width:0;font-size:20px;font-weight:650;letter-spacing:-.015em;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.icon{display:none;width:38px;height:38px;place-items:center;border-radius:999px;color:var(--text);margin-left:-8px;transition:transform 140ms var(--ease-out),background-color 140ms var(--ease-out)}
+.icon:active{transform:scale(.9);background:rgba(255,255,255,.07)}
+.logout-form{display:flex;margin:0;flex:none}
+.logout-form .tab{display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:0 12px;border-radius:999px;border:1px solid var(--line);background:transparent;color:var(--muted);font-size:12.5px;font-weight:600;transition:transform 140ms var(--ease-out),background-color 140ms var(--ease-out),color 140ms var(--ease-out)}
+.logout-form .tab:active{transform:scale(.96);background:rgba(255,255,255,.06)}
+main{max-width:680px;margin:0 auto;padding:12px 16px calc(96px + env(safe-area-inset-bottom,0px));padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+.chips{display:flex;gap:8px;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:none;padding:2px 0 12px;margin:0}
 .chips::-webkit-scrollbar{display:none}
-.chips button{white-space:nowrap}
-.bar{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap}
-.bar .spacer{flex:1}
-.date-label{font-weight:600;font-size:15px;min-width:110px;text-align:center}
-.row{display:block;width:100%;text-align:left;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:0 0 8px;color:var(--text)}
-.row.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
-.row .t{font-weight:600}
-.row .s{color:var(--muted);font-size:14px;margin-top:2px}
-.live{color:var(--bad);font-weight:700;font-size:12px;margin-right:6px;letter-spacing:.03em}
-.sec{font-size:13px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin:16px 0 8px}
-.Smooth,.OK{color:var(--good)}.lag{color:var(--warn)}.fail{color:var(--bad)}
-input{width:100%;font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px}
-#player-wrap{display:none;margin-bottom:10px}
-video{width:100%;background:#000;border-radius:12px;aspect-ratio:16/9;display:block;margin-bottom:8px}
-#status{color:var(--muted);font-size:14px;margin:6px 0 10px;min-height:1em}
-.muted{color:var(--muted)}
+@media (min-width:560px){.chips{flex-wrap:wrap;overflow:visible}}
+.chip{flex:none;display:inline-flex;align-items:center;height:36px;padding:0 14px;border-radius:999px;background:var(--surface);border:1px solid var(--line);color:var(--muted);font-size:13.5px;font-weight:600;white-space:nowrap;transition:transform 140ms var(--ease-out),background-color 140ms var(--ease-out),border-color 140ms var(--ease-out),color 140ms var(--ease-out)}
+.chip.on{background:var(--text);border-color:var(--text);color:#0b0d10}
+.chip:active{transform:scale(.96)}
+.chipmsg{font-size:13px;color:var(--muted);padding:8px 2px}
+.datebar{display:flex;align-items:center;gap:8px;margin:0 0 12px}
+.date-label{flex:1;text-align:center;font-size:14px;font-weight:600;letter-spacing:-.005em;font-variant-numeric:tabular-nums;white-space:nowrap}
+.datebar .icon{display:grid;width:38px;height:38px;margin:0;background:var(--surface);border:1px solid var(--line);color:var(--text)}
+.datebar .icon .ico{width:18px;height:18px}
+.datebar .icon:active{transform:scale(.92);background:var(--surface2)}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:38px;padding:0 12px;border-radius:999px;border:1px solid var(--line);background:var(--surface);color:var(--text);font-size:13.5px;font-weight:600;white-space:nowrap;transition:transform 140ms var(--ease-out),background-color 140ms var(--ease-out),border-color 140ms var(--ease-out),color 140ms var(--ease-out)}
+.btn:active{transform:scale(.96)}
+.btn:disabled{opacity:.5}
+.btn.sm{height:34px;padding:0 12px;font-size:13px}
+.btn .ico{width:16px;height:16px}
+.spin{animation:spin .9s linear infinite}
+.search{position:relative;margin:0 0 6px}
+.search>.ico{position:absolute;left:13px;top:50%;margin-top:-9px;width:18px;height:18px;color:var(--faint);pointer-events:none}
+.search input{width:100%;height:46px;padding:0 44px 0 40px;border-radius:14px;border:1px solid var(--line);background:var(--surface);color:var(--text);font-size:16px;outline:none;-webkit-appearance:none;appearance:none;transition:border-color 160ms var(--ease-out),box-shadow 160ms var(--ease-out)}
+.search input::placeholder{color:var(--faint)}
+.search input:focus{border-color:rgba(106,166,255,.55);box-shadow:0 0 0 3px rgba(106,166,255,.15)}
+.search input::-webkit-search-cancel-button,.search input::-webkit-search-decoration{-webkit-appearance:none;display:none}
+.search .clear{display:none;position:absolute;right:6px;top:50%;width:34px;height:34px;margin-top:-17px;place-items:center;border-radius:999px;color:var(--muted);transition:transform 140ms var(--ease-out),background-color 140ms var(--ease-out)}
+.search .clear:active{transform:scale(.9);background:rgba(255,255,255,.06)}
+.search .clear .ico{width:16px;height:16px}
+.search.has .clear{display:grid}
+.sec{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin:0;padding:18px 4px 8px;font-size:11.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.sec>span:first-child{white-space:nowrap}
+.sec-note{min-width:0;font-size:11.5px;font-weight:500;letter-spacing:.01em;text-transform:none;color:var(--muted);opacity:.95;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.list{background:var(--surface);border:1px solid var(--line);border-radius:16px;overflow:hidden}
+.row{position:relative;display:flex;align-items:center;gap:10px;width:100%;min-height:66px;padding:12px 14px;border:0;background:transparent;color:var(--text);text-align:left;font:inherit;transition:background-color 140ms var(--ease-out)}
+.row+.row::before{content:"";position:absolute;top:0;left:14px;right:14px;height:1px;background:var(--line);pointer-events:none}
+.row:active{background:rgba(255,255,255,.055)}
+.row:disabled{opacity:.5}
+.row.active{background:rgba(106,166,255,.1);box-shadow:inset 2px 0 0 var(--accent)}
+.row-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
+.t{font-size:15.5px;font-weight:600;line-height:1.3;letter-spacing:-.005em;overflow-wrap:anywhere}
+.s{font-size:13px;line-height:1.35;color:var(--muted);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.tile{width:40px;height:40px;border-radius:11px;display:grid;place-items:center;flex:none}
+.tile .ico{width:20px;height:20px}
+.tile.sh{background:var(--accent-soft);color:#9dc0ff}
+.tile.sh .ico{fill:currentColor;stroke:none}
+.tile.ch{background:rgba(255,255,255,.05);color:#a7b0bc}
+.badge{display:inline-flex;align-items:center;gap:5px;font-size:10.5px;font-weight:700;letter-spacing:.06em;padding:2px 6px;border-radius:6px;vertical-align:1px;margin-right:7px}
+.badge.live{color:#ffb3b3;background:rgba(255,92,92,.16)}
+.badge.live i{width:5px;height:5px;border-radius:50%;background:#ff5c5c}
+.sdot{width:8px;height:8px;border-radius:50%;flex:none;background:#7d8794}
+.sdot.ok{background:var(--ok)}.sdot.lag{background:var(--warn)}.sdot.fail{background:var(--bad)}.sdot.wait{background:#7d8794}
+.st{font-weight:600}
+.st.ok{color:var(--ok)}.st.lag{color:var(--warn)}.st.fail{color:var(--bad)}.st.wait{color:var(--muted)}
+.toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:0 0 8px}
+.seg{display:inline-flex;padding:2px;gap:2px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
+.segb{display:inline-flex;align-items:center;height:30px;padding:0 8px;border-radius:999px;font-size:12.5px;font-weight:600;color:var(--muted);white-space:nowrap;transition:transform 140ms var(--ease-out),background-color 140ms var(--ease-out),color 140ms var(--ease-out)}
+.segb.on{background:var(--text);color:#0b0d10}
+.segb:active{transform:scale(.95)}
+.toggle{display:inline-flex;align-items:center;gap:6px;height:34px;padding:0 9px;border-radius:999px;border:1px solid var(--line);background:var(--surface);color:var(--muted);font-size:12.5px;font-weight:600;white-space:nowrap;transition:transform 140ms var(--ease-out),background-color 140ms var(--ease-out),border-color 140ms var(--ease-out),color 140ms var(--ease-out)}
+.toggle.on{color:var(--accent);border-color:rgba(106,166,255,.34);background:var(--accent-soft)}
+.toggle:active{transform:scale(.96)}
+.tdot{width:6px;height:6px;border-radius:50%;background:currentColor}
+.note{display:flex;align-items:center;gap:6px;min-height:20px;margin:0 2px 8px;font-size:13px;line-height:1.35;color:var(--muted);overflow-wrap:anywhere}
+.note.bad{color:#ffb4b4}
+.more{display:flex;align-items:center;justify-content:center;width:100%;min-height:44px;margin-top:10px;padding:10px 14px;border-radius:13px;border:1px solid var(--line);background:var(--surface);color:var(--muted);font-size:13px;font-weight:600;transition:transform 140ms var(--ease-out),background-color 140ms var(--ease-out),color 140ms var(--ease-out)}
+.more:active{transform:scale(.985);background:var(--surface2)}
+.hint{font-size:12.5px;line-height:1.45;color:var(--muted);opacity:.9;text-align:center;margin:12px 4px 0;overflow-wrap:anywhere}
+.empty{display:flex;flex-direction:column;align-items:center;text-align:center;padding:38px 18px;gap:6px}
+.empty-ico{width:48px;height:48px;border-radius:15px;background:var(--surface);border:1px solid var(--line);display:grid;place-items:center;color:var(--muted);margin-bottom:6px}
+.empty-ico .ico{width:22px;height:22px}
+.empty strong{font-size:15px;font-weight:600;letter-spacing:-.005em;overflow-wrap:anywhere}
+.empty p{font-size:13.5px;line-height:1.45;color:var(--muted);max-width:34ch;margin:0;overflow-wrap:anywhere}
+.empty .btn{margin-top:10px}
+.skrow{position:relative;display:flex;align-items:center;gap:10px;min-height:66px;padding:12px 14px}
+.skrow+.skrow::before{content:"";position:absolute;top:0;left:14px;right:14px;height:1px;background:var(--line)}
+.sklines{flex:1;display:flex;flex-direction:column;gap:9px}
+.sk{background:var(--surface2);border-radius:6px;animation:pulse 1.4s ease-in-out infinite}
+.sk1{height:13px;width:58%;max-width:210px;border-radius:5px}
+.sk2{height:10px;width:34%;max-width:120px}
+.sktile{width:40px;height:40px;border-radius:11px;flex:none}
+.skdot{width:8px;height:8px;border-radius:50%;flex:none}
+.skchip{width:64px;height:36px;border-radius:999px;flex:none;display:inline-block}
+#player-wrap{display:none;margin:0 0 12px;animation:rise .24s var(--ease-out)}
+video{display:block;width:100%;aspect-ratio:16/9;background:#000;border-radius:16px;border:1px solid var(--line);object-fit:contain}
+#jump-live{display:none;align-items:center;gap:6px;height:36px;margin-top:10px;padding:0 13px;border-radius:999px;border:1px solid var(--line);background:var(--surface);color:var(--text);font-size:13px;font-weight:600;transition:transform 140ms var(--ease-out),background-color 140ms var(--ease-out)}
+#jump-live .ico{width:16px;height:16px;color:var(--accent)}
+#jump-live:active{transform:scale(.96);background:var(--surface2)}
+#status{font-size:13px;line-height:1.4;color:var(--muted);margin:8px 2px 10px}
+#status:empty{display:none}
+.tabs{position:fixed;left:0;right:0;bottom:0;z-index:30;padding-bottom:env(safe-area-inset-bottom,0px);background:rgba(11,13,16,.86);backdrop-filter:blur(20px) saturate(160%);-webkit-backdrop-filter:blur(20px) saturate(160%);border-top:1px solid rgba(255,255,255,.07)}
+.tabs-in{max-width:680px;margin:0 auto;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));padding-left:max(6px,env(safe-area-inset-left,0px));padding-right:max(6px,env(safe-area-inset-right,0px))}
+.tabs .tab{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;min-height:54px;padding:9px 0 7px;color:#87909d;font-size:11px;font-weight:600;letter-spacing:.01em;border-radius:12px;transition:color 140ms var(--ease-out),transform 140ms var(--ease-out)}
+.tabs .tab .ico{width:22px;height:22px}
+.tabs .tab.on{color:var(--text)}
+.tabs .tab.on .ico{color:var(--accent)}
+.tabs .tab:active{transform:scale(.93)}
+@keyframes pulse{50%{opacity:.42}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes rise{from{opacity:0;transform:translateY(6px) scale(.985)}}
+@media (hover:hover) and (pointer:fine){
+.row:hover{background:rgba(255,255,255,.035)}
+.row.active:hover{background:rgba(106,166,255,.13)}
+.row:disabled:hover{background:transparent}
+.chip:hover,.btn:not(:disabled):hover,.more:hover{background:var(--surface2);color:var(--text)}
+.chip.on:hover{background:var(--text);color:#0b0d10}
+.icon:hover,.search .clear:hover,.logout-form .tab:hover{background:rgba(255,255,255,.06);color:var(--text)}
+.datebar .icon:hover{background:var(--surface2)}
+.tabs .tab:hover{color:var(--text)}
+.segb:hover{color:var(--text)}
+.segb.on:hover{color:#0b0d10}
+.toggle:hover{color:var(--text)}
+.toggle.on:hover{color:var(--accent)}
+#jump-live:hover{background:var(--surface2)}
+}
+@media (prefers-reduced-motion:reduce){
+.sk,.spin,#player-wrap{animation:none}
+.icon:active,.chip:active,.btn:active,.segb:active,.toggle:active,.more:active,.tabs .tab:active,.logout-form .tab:active,.search .clear:active,#jump-live:active{transform:none}
+}
+@media (prefers-reduced-transparency:reduce){
+header,.tabs{background:var(--bg);backdrop-filter:none;-webkit-backdrop-filter:none}
+}
 </style></head><body>
-<header><div class="hdr"><button id="back" onclick="history.back()">&larr;</button><h1 id="title">Sports</h1>
-<a class="tab" id="tab-sports" href="#/">Sports</a><a class="tab" id="tab-tv" href="#/tv">TV</a><a class="tab" id="tab-replays" href="#/replays">Replays</a><a class="tab" id="tab-search" href="#/search">Search</a><!--LOGOUT--></div></header>
-<main><div id="player-wrap"><video id="video" controls playsinline autoplay></video><div class="bar"><button id="jump-live" onclick="jumpLive()">Jump to live</button></div></div><div id="status" role="status"></div><div id="view"></div></main>
+<header><div class="hdr">
+<button type="button" id="back" class="icon" data-act="back" aria-label="Back"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button>
+<h1 id="title">Sports</h1>
+<!--LOGOUT-->
+</div></header>
+<main>
+<div id="player-wrap"><video id="video" controls playsinline autoplay></video><button type="button" id="jump-live" data-act="live"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6"/></svg>Jump to live</button></div>
+<div id="status" role="status" aria-live="polite"></div>
+<div id="view"></div>
+</main>
+<nav class="tabs" aria-label="Sections"><div class="tabs-in">
+<a class="tab" id="tab-sports" href="#/"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4h10v5a5 5 0 0 1-10 0z"/><path d="M7 6H4v2a3 3 0 0 0 3 3M17 6h3v2a3 3 0 0 1-3 3M8 21h8M12 17v4"/></svg><span>Sports</span></a>
+<a class="tab" id="tab-tv" href="#/tv"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2.5"/><path d="M8 21h8M12 18v3"/></svg><span>TV</span></a>
+<a class="tab" id="tab-replays" href="#/replays"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 2.6-6.4L3 8"/><path d="M3 3v5h5"/><path d="M12 8v4l3 2"/></svg><span>Replays</span></a>
+<a class="tab" id="tab-search" href="#/search"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span>Search</span></a>
+</div></nav>
 <script>
 const view = document.getElementById('view'), statusLine = document.getElementById('status'), video = document.getElementById('video'), playerWrap = document.getElementById('player-wrap'), jumpLiveBtn = document.getElementById('jump-live');
-let hls = null, timer = null, channels = null, replayLeagues = null, showFailed = false, sideFilter = 'all', route = 0;
+let hls = null, timer = null, channels = null, channelMap = null, leagues = null, replayLeagues = null, showFailed = false, sideFilter = 'all', route = 0, tvQuery = '';
 let backupEnabled = localStorage.getItem('backup') !== '0';
-let playback = null, activeSourceIdx = null;
+let playback = null, activeSourceIdx = null, viewActions = {}, lastHash = null;
+const searchCache = new Map(), titles = new Map(), scrollPos = new Map();
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const dec = s => { try { return decodeURIComponent(s || ''); } catch (e) { return s || ''; } };
+const P = {
+  back: '<path d="m15 6-6 6 6 6"/>',
+  chev: '<path d="m9 6 6 6-6 6"/>',
+  x: '<path d="M6 6l12 12M18 6 6 18"/>',
+  play: '<path d="M8 5.5v13L19 12z" fill="currentColor" stroke="none"/>',
+  tv: '<rect x="3" y="6" width="18" height="12" rx="2.5"/><path d="M8 21h8M12 18v3"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+  cal: '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M8 3v4M16 3v4M3 10h18"/>',
+  replay: '<path d="M3 12a9 9 0 1 0 2.6-6.4L3 8"/><path d="M3 3v5h5"/><path d="M12 8v4l3 2"/>',
+  alert: '<path d="M12 3 2.5 20h19z"/><path d="M12 10v4M12 17.2v.1"/>',
+  refresh: '<path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/>',
+};
+const svg = (p, cls = '') => `<svg class="ico${cls ? ' ' + cls : ''}" viewBox="0 0 24 24" aria-hidden="true">${p}</svg>`;
+const reduceMotion = () => globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true;
+const fmt = n => Number(n).toLocaleString();
+const when = iso => new Date(iso).toLocaleString([], {weekday: 'short', hour: 'numeric', minute: '2-digit'});
+const matchChannels = raw => {
+  const ws = raw.toLowerCase().split(/\s+/).filter(w => w.length >= 2);
+  const words = ws.length ? ws : [raw.toLowerCase()];
+  return channels.filter(c => words.every(w => c.lc.includes(w)));
+};
+const RETRY = '<button type="button" class="btn" data-act="retry">Try again</button>';
+const CLEAR = '<button type="button" class="btn" data-act="clear-q">Clear search</button>';
 async function api(path) {
   const r = await fetch(path, {signal: globalThis.AbortSignal?.timeout?.(50000)});
   if (r.redirected && new URL(r.url).pathname === '/login') {
@@ -871,9 +1079,11 @@ function browserHls() {
 }
 function frame(title, back, tab) {
   document.getElementById('title').textContent = title;
-  document.getElementById('back').style.display = back ? 'block' : 'none';
+  document.getElementById('back').style.display = back ? 'grid' : 'none';
   for (const name of ['sports', 'tv', 'replays', 'search']) {
-    document.getElementById('tab-' + name).classList.toggle('on', tab === name);
+    const el = document.getElementById('tab-' + name);
+    el.classList.toggle('on', tab === name);
+    el.setAttribute?.('aria-current', tab === name ? 'page' : 'false');
   }
 }
 function cancelRetry(session) {
@@ -936,7 +1146,6 @@ function formatDay(dayStr) {
   const [y, m, d] = dayStr.split('-').map(Number);
   return new Date(y, m - 1, d).toLocaleDateString([], {weekday: 'short', month: 'short', day: 'numeric'});
 }
-
 function retryPlayback(session, restart, renew = false) {
   if (playback !== session || session.userPaused || session.resolving || video.ended) return;
   clearTimeout(session.stallTimer);
@@ -993,7 +1202,6 @@ function retryPlayback(session, restart, renew = false) {
     watchPlayback(session);
   }, delay);
 }
-
 function startHls(session) {
   const Hls = session.Hls;
   const player = hls = new Hls({liveSyncDurationCount: 3});
@@ -1006,101 +1214,216 @@ function startHls(session) {
   player.loadSource(session.url);
   player.attachMedia(video);
 }
-
+const section = (title, note, body) => body ? `<h2 class="sec"><span>${esc(title)}</span><span class="sec-note">${esc(note || '')}</span></h2>${body}` : '';
+const empty = (icon, title, sub = '', action = '') => `<div class="empty"><span class="empty-ico">${icon}</span><strong>${esc(title)}</strong>${sub ? `<p>${esc(sub)}</p>` : ''}${action}</div>`;
+const skrow = kind => `<div class="skrow">${kind === 'tile' ? '<span class="sk sktile"></span>' : kind === 'dot' ? '<span class="sk skdot"></span>' : ''}<div class="sklines"><span class="sk sk1"></span><span class="sk sk2"></span></div></div>`;
+const skeleton = (n, kind = '') => `<div class="list sklist" aria-hidden="true">${Array(n).fill(0).map(() => skrow(kind)).join('')}</div>`;
+const chipsSkeleton = () => [64, 52, 74, 58].map(w => `<span class="sk skchip" style="width:${w}px"></span>`).join('');
+const chipsHtml = (items, active, href) => items.map(l => `<a class="chip${l.id === active ? ' on' : ''}" href="${href(l)}">${esc(l.name)}</a>`).join('');
+const channelRow = c => {
+  const shows = c.group === 'shows', n = c.count ?? 1;
+  const meta = shows ? (n === 1 ? 'Episode' : n + ' episodes') : n + ' source' + (n === 1 ? '' : 's');
+  return `<a class="row" href="#/channel/${encodeURIComponent(c.name)}"><span class="tile ${shows ? 'sh' : 'ch'}">${shows ? svg(P.play) : svg(P.tv)}</span><span class="row-body"><span class="t">${esc(c.name)}</span><span class="s">${meta}</span></span>${svg(P.chev, 'chev')}</a>`;
+};
+const gameRow = (g, href) => `<a class="row" href="${href}"><span class="row-body"><span class="t">${g.state === 'live' ? '<span class="badge live"><i></i>LIVE</span>' : ''}${esc(g.title)}</span><span class="s">${esc(when(g.start))}${g.tv ? ' · ' + esc(g.tv) : ''}</span></span>${svg(P.chev, 'chev')}</a>`;
+const replayRow = r => `<a class="row" href="#/replay/${encodeURIComponent(r.id)}/${encodeURIComponent(r.title)}"><span class="row-body"><span class="t">${esc(r.title)}</span><span class="s">${esc(r.day)} · ${r.count} source${r.count === 1 ? '' : 's'}</span></span>${svg(P.chev, 'chev')}</a>`;
+const isList = hash => !['game', 'channel', 'replay'].includes(hash.replace(/^#\/?/, '').split('/')[0]);
+function settle(hash) {
+  const y = scrollPos.get(hash);
+  if (y == null) return;
+  scrollPos.delete(hash);
+  scrollTo({top: y, behavior: 'auto'});
+}
+const setHash = hash => { try { history.replaceState(null, '', hash); lastHash = location.hash; } catch (e) {} };
 async function sports(league, day) {
+  const today = todayStr();
   league = league || localStorage.getItem('league') || 'nba';
-  day = day || todayStr();
+  day = /^\d{4}-\d{2}-\d{2}$/.test(day || '') ? day : today;
   try { localStorage.setItem('league', league); } catch (e) {}
   frame('Sports', false, 'sports'); stop();
-  view.innerHTML = `<div class="chips"></div><div class="bar"><a href="#/league/${league}/${shiftDay(day, -1)}"><button>&lsaquo; Prev</button></a><span class="date-label">${esc(formatDay(day))}</span><a href="#/league/${league}/${shiftDay(day, 1)}"><button>Next &rsaquo;</button></a><span class="spacer"></span>${day !== todayStr() ? `<a href="#/league/${league}"><button>Today</button></a>` : ''}</div><div id="games" class="muted">Loading games...</div>`;
-  const chips = view.querySelector('.chips'), list = document.getElementById('games'), mine = route;
-  api('api/leagues').then(leagues => {
+  viewActions = {};
+  const h = location.hash, mine = route;
+  view.innerHTML = `<div class="chips">${leagues ? chipsHtml(leagues, league, l => `#/league/${l.id}/${day}`) : chipsSkeleton()}</div>`
+    + `<div class="datebar"><a class="icon" href="#/league/${league}/${shiftDay(day, -1)}" aria-label="Previous day">${svg(P.back)}</a><span class="date-label">${esc(formatDay(day))}</span><a class="icon" href="#/league/${league}/${shiftDay(day, 1)}" aria-label="Next day">${svg(P.chev)}</a>${day !== today ? `<a class="btn sm" href="#/league/${league}">Today</a>` : ''}</div>`
+    + `<div id="games">${skeleton(3)}</div>`;
+  const chips = view.querySelector('.chips'), list = document.getElementById('games');
+  if (leagues) chips.querySelector('.on')?.scrollIntoView({inline: 'center', block: 'nearest'});
+  else api('api/leagues').then(data => {
     if (mine !== route) return;
-    chips.innerHTML = leagues.map(l => `<a href="#/league/${l.id}/${day}"><button class="${l.id === league ? 'tab on' : ''}">${esc(l.name)}</button></a>`).join('');
+    leagues = data;
+    chips.innerHTML = chipsHtml(leagues, league, l => `#/league/${l.id}/${day}`);
     chips.querySelector('.on')?.scrollIntoView({inline: 'center', block: 'nearest'});
-  }).catch(() => { if (mine === route) chips.textContent = 'Could not load leagues.'; });
+  }).catch(() => { if (mine === route) chips.innerHTML = '<span class="chipmsg">Could not load leagues.</span>'; });
   try {
-    const games = await api('api/games?league=' + encodeURIComponent(league) + '&day=' + encodeURIComponent(day)); if (mine !== route) return;
-    list.className = '';
-    list.innerHTML = games.length ? games.map(g => `<a class="row" href="#/game/${league}/${g.id}/${day}"><div class="t">${g.state === 'live' ? '<span class="live">LIVE</span>' : ''}${esc(g.title)}</div><div class="s">${new Date(g.start).toLocaleString([], {weekday:'short', hour:'numeric', minute:'2-digit'})}${g.tv ? ' · ' + esc(g.tv) : ''}</div></a>`).join('')
-      : '<p class="muted">No live or upcoming games for this date.</p>';
-  } catch (e) { list.textContent = 'Could not load games: ' + e.message; }
+    const games = await api('api/games?league=' + encodeURIComponent(league) + '&day=' + encodeURIComponent(day));
+    if (mine !== route) return;
+    for (const g of games) titles.set(league + '/' + g.id, g.title);
+    list.innerHTML = games.length
+      ? `<div class="list">${games.map(g => gameRow(g, `#/game/${league}/${g.id}/${day}`)).join('')}</div>`
+      : empty(svg(P.cal), day === today ? 'No games today' : 'No games on ' + formatDay(day), 'Try another day or league.', day !== today ? `<a class="btn" href="#/league/${league}">Go to today</a>` : '');
+  } catch (e) {
+    if (mine === route) list.innerHTML = empty(svg(P.alert), "Couldn't load games", e.message, RETRY);
+  }
+  if (mine === route) settle(h);
 }
-
 async function tvList() {
   frame('Live TV', false, 'tv'); stop();
-  view.innerHTML = '<input id="q" placeholder="Search channels" autocomplete="off"><div id="ch" class="muted">Loading channels...</div>';
-  const mine = route;
-  try { channels = channels || await api('api/channels'); } catch (e) { document.getElementById('ch').textContent = 'Could not load channels: ' + e.message; return; }
-  if (mine !== route) return;
+  const h = location.hash, mine = route;
+  view.innerHTML = `<div class="search">${svg(P.search)}<input id="q" type="search" placeholder="Search channels and shows" aria-label="Search channels and shows" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="search"><button type="button" class="clear" data-act="clear-q" aria-label="Clear search">${svg(P.x)}</button></div><div id="ch"></div>`;
   const q = document.getElementById('q'), box = document.getElementById('ch');
+  q.value = tvQuery; q.parentNode?.classList.toggle('has', !!tvQuery);
+  let showLimit = 30, liveLimit = 60;
   const draw = () => {
-    const words = q.value.toLowerCase().split(/\s+/).filter(Boolean);
-    const hits = channels.filter(c => words.every(w => c.name.toLowerCase().includes(w)));
-    const shown = words.length ? hits.slice(0, 200) : hits.filter(c => c.featured).concat(hits.filter(c => !c.featured).slice(0, 60));
-    const row = c => `<a class="row" href="#/channel/${encodeURIComponent(c.name)}"><div class="t">${esc(c.name)}</div><div class="s">${c.group === 'shows' ? (c.count === 1 ? 'episode' : c.count + ' episodes') : c.count + ' source' + (c.count === 1 ? '' : 's')}</div></a>`;
-    const part = (title, items) => items.length ? (title ? `<div class="sec">${title}</div>` : '') + items.map(row).join('') : '';
-    const series = shown.filter(c => c.group === 'shows'), live = shown.filter(c => c.group !== 'shows');
-    box.className = '';
-    box.innerHTML = part(series.length ? 'TV Shows' : '', series) + part(series.length ? 'Live TV' : '', live) +
-      (hits.length > shown.length ? `<p class="muted">Search to see all ${hits.length} channels.</p>` : '');
+    if (mine !== route || !channels) return;
+    const raw = q.value.trim(), words = raw.toLowerCase().split(/\s+/).filter(Boolean);
+    const hits = words.length ? matchChannels(raw) : channels;
+    const series = hits.filter(c => c.group === 'shows');
+    const pool = hits.filter(c => c.group !== 'shows');
+    const live = words.length ? pool : pool.filter(c => c.featured).concat(pool.filter(c => !c.featured));
+    const ss = series.slice(0, showLimit), ls = live.slice(0, liveLimit);
+    let html = '';
+    if (series.length) {
+      html += section('TV Shows', `${fmt(series.length)} episode${series.length === 1 ? '' : 's'} · on this computer`, `<div class="list">${ss.map(channelRow).join('')}</div>`);
+      if (series.length > ss.length) html += showLimit < 300 ? `<button type="button" class="more" data-act="tv-more" data-k="s">Show more episodes (${fmt(series.length - ss.length)})</button>` : '<p class="hint">Too many episodes to list — search to narrow.</p>';
+    }
+    if (live.length) {
+      html += section('Live TV', `${fmt(live.length)} channel${live.length === 1 ? '' : 's'}`, `<div class="list">${ls.map(channelRow).join('')}</div>`);
+      if (live.length > ls.length) html += liveLimit < 300 ? `<button type="button" class="more" data-act="tv-more" data-k="l">Show more channels (${fmt(live.length - ls.length)})</button>` : '<p class="hint">Too many channels to list — search to narrow.</p>';
+    }
+    if (!series.length && !live.length) {
+      html = raw ? empty(svg(P.search), `No channels match “${raw}”`, 'Check the spelling, or try a broader name.', CLEAR) : empty(svg(P.tv), 'No channels available', 'The channel directory is empty right now.');
+    } else if (!words.length && channels.length > ss.length + ls.length) {
+      html += `<p class="hint">Type to search all ${fmt(channels.length)} channels and shows.</p>`;
+    }
+    box.innerHTML = html;
   };
-  q.oninput = draw; draw();
+  const reset = () => { showLimit = 30; liveLimit = 60; };
+  q.oninput = () => { reset(); tvQuery = q.value; q.parentNode?.classList.toggle('has', !!q.value); draw(); };
+  viewActions = {
+    'clear-q': () => { q.value = ''; tvQuery = ''; reset(); q.parentNode?.classList.toggle('has', false); q.focus?.(); draw(); },
+    'tv-more': el => { if (el.dataset.k === 's') showLimit = Math.min(showLimit + 30, 300); else liveLimit = Math.min(liveLimit + 60, 300); draw(); },
+  };
+  if (channels) { draw(); settle(h); return; }
+  box.innerHTML = skeleton(5, 'tile');
+  try {
+    const data = await api('api/channels');
+    if (mine !== route) return;
+    channels = data.map(c => ({...c, lc: c.name.toLowerCase()}));
+    channelMap = new Map(channels.map(c => [c.name, c]));
+  } catch (e) {
+    if (mine === route) { box.innerHTML = empty(svg(P.alert), "Couldn't load channels", e.message, RETRY); settle(h); }
+    return;
+  }
+  draw(); settle(h);
 }
-
 async function replaysView(league) {
   frame('Replays', false, 'replays'); stop();
-  view.innerHTML = '<div class="chips"></div><div id="rep" class="muted">Loading replays...</div>';
-  const chips = view.querySelector('.chips'), box = document.getElementById('rep'), mine = route;
-  try { replayLeagues = replayLeagues || await api('api/replay_leagues'); } catch (e) { box.textContent = 'Could not load replay leagues.'; return; }
+  viewActions = {};
+  const h = location.hash, mine = route;
+  view.innerHTML = `<div class="chips">${replayLeagues ? chipsHtml(replayLeagues, league || replayLeagues[0]?.id, l => `#/replays/${l.id}`) : chipsSkeleton()}</div><div id="rep">${skeleton(4)}</div>`;
+  const chips = view.querySelector('.chips'), box = document.getElementById('rep');
+  try {
+    if (!replayLeagues) replayLeagues = await api('api/replay_leagues');
+  } catch (e) {
+    if (mine === route) { box.innerHTML = empty(svg(P.alert), "Couldn't load replay leagues", e.message, RETRY); settle(h); }
+    return;
+  }
   if (mine !== route) return;
-  league = league || (replayLeagues[0]?.id || 'nba');
-  chips.innerHTML = replayLeagues.map(l => `<a href="#/replays/${l.id}"><button class="${l.id === league ? 'tab on' : ''}">${esc(l.name)}</button></a>`).join('');
+  league = league || replayLeagues[0]?.id || 'nba';
+  chips.innerHTML = chipsHtml(replayLeagues, league, l => `#/replays/${l.id}`);
   chips.querySelector('.on')?.scrollIntoView({inline: 'center', block: 'nearest'});
   try {
-    const items = await api('api/replays?league=' + encodeURIComponent(league)); if (mine !== route) return;
-    box.className = '';
-    box.innerHTML = items.length ? items.map(r => `<a class="row" href="#/replay/${encodeURIComponent(r.id)}/${encodeURIComponent(r.title)}"><div class="t">${esc(r.title)}</div><div class="s">${esc(r.day)} · ${r.count} source${r.count === 1 ? '' : 's'}</div></a>`).join('')
-      : '<p class="muted">No replays found for this league.</p>';
-  } catch (e) { box.textContent = 'Could not load replays: ' + e.message; }
+    const items = await api('api/replays?league=' + encodeURIComponent(league));
+    if (mine !== route) return;
+    const shown = items.slice(0, 80);
+    box.innerHTML = items.length
+      ? `<div class="list">${shown.map(replayRow).join('')}</div>` + (items.length > shown.length ? `<p class="hint">Showing the first 80 of ${fmt(items.length)} replays — use Search to narrow.</p>` : '')
+      : empty(svg(P.replay), 'No replays found', 'Try another league.');
+  } catch (e) {
+    if (mine === route) box.innerHTML = empty(svg(P.alert), "Couldn't load replays", e.message, RETRY);
+  }
+  if (mine === route) settle(h);
 }
-
 async function searchView(initial) {
   frame('Search', false, 'search'); stop();
-  view.innerHTML = `<input id="sq" placeholder="Search teams, games, channels, or replays" autocomplete="off" value="${esc(initial || '')}"><div id="sr" class="muted">Type a team, matchup, or channel name.</div>`;
-  const sq = document.getElementById('sq'), box = document.getElementById('sr'), mine = route;
-  let debounce = null;
-  const run = async () => {
-    const q = sq.value.trim();
-    if (!q) { box.className = 'muted'; box.textContent = 'Type a team, matchup, or channel name.'; return; }
-    box.className = 'muted'; box.textContent = 'Searching...';
-    try {
-      const res = await api('api/search?q=' + encodeURIComponent(q)); if (mine !== route) return;
-      let html = '';
-      if (res.games?.length) {
-        html += '<div class="sec">Live &amp; Upcoming</div>' + res.games.map(g => `<a class="row" href="#/game/${g.league}/${g.id}"><div class="t">${g.state === 'live' ? '<span class="live">LIVE</span>' : ''}${esc(g.title)}</div><div class="s">${esc(g.league.toUpperCase())} · ${new Date(g.start).toLocaleString([], {weekday:'short', hour:'numeric', minute:'2-digit'})}${g.tv ? ' · ' + esc(g.tv) : ''}</div></a>`).join('');
-      }
-      if (res.channels?.length) {
-        html += '<div class="sec">Channels</div>' + res.channels.map(c => `<a class="row" href="#/channel/${encodeURIComponent(c.name)}"><div class="t">${esc(c.name)}</div><div class="s">${c.count} source${c.count === 1 ? '' : 's'}</div></a>`).join('');
-      }
-      if (res.replays?.length) {
-        html += '<div class="sec">Replays</div>' + res.replays.map(r => `<a class="row" href="#/replay/${encodeURIComponent(r.id)}/${encodeURIComponent(r.title)}"><div class="t">${esc(r.title)}</div><div class="s">${esc(r.day)} · ${r.count} source${r.count === 1 ? '' : 's'}</div></a>`).join('');
-      }
-      box.className = '';
-      box.innerHTML = html || '<p class="muted">No matches found.</p>';
-    } catch (e) { if (mine === route) box.textContent = 'Search failed: ' + e.message; }
+  const h = location.hash, mine = route;
+  view.innerHTML = `<div class="search">${svg(P.search)}<input id="sq" type="search" placeholder="Teams, games, channels, replays" aria-label="Search teams, games, channels, and replays" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" value="${esc(initial || '')}"><button type="button" class="clear" data-act="clear-q" aria-label="Clear search">${svg(P.x)}</button></div><div id="sr"></div>`;
+  const sq = document.getElementById('sq'), box = document.getElementById('sr');
+  let seq = 0, debounce = null;
+  const idle = () => empty(svg(P.search), 'Find anything', 'Search teams, games, channels, or replays.');
+  const known = c => channelMap?.get(c.name) || c;
+  const localFor = query => channels ? matchChannels(query).slice(0, 40) : null;
+  const results = (res, query) => {
+    let html = '';
+    const chans = res.channels || [], games = res.games || [], reps = res.replays || [];
+    if (chans.length) html += section('Channels', `${chans.length} match${chans.length === 1 ? '' : 'es'}`, `<div class="list">${chans.map(c => channelRow(known(c))).join('')}</div>`);
+    if (games.length) html += section('Live & Upcoming', `${games.length} game${games.length === 1 ? '' : 's'}`, `<div class="list">${games.map(g => { titles.set(g.league + '/' + g.id, g.title); return gameRow(g, `#/game/${g.league}/${g.id}`); }).join('')}</div>`);
+    if (reps.length) html += section('Replays', `${reps.length} replay${reps.length === 1 ? '' : 's'}`, `<div class="list">${reps.map(replayRow).join('')}</div>`);
+    return html || empty(svg(P.search), `No matches for “${query}”`, 'Try a team, channel, or league name.', CLEAR);
   };
-  sq.oninput = () => { clearTimeout(debounce); debounce = setTimeout(run, 250); };
-  sq.focus();
-  if (initial) run();
+  const pending = local => (local && local.length
+    ? section('Channels', `${local.length} match${local.length === 1 ? '' : 'es'}`, `<div class="list">${local.map(channelRow).join('')}</div>`) + skeleton(2)
+    : skeleton(4));
+  const run = async query => {
+    const my = ++seq;
+    try {
+      const res = await api('api/search?q=' + encodeURIComponent(query));
+      if (mine !== route || my !== seq) return;
+      searchCache.set(query, res);
+      box.innerHTML = results(res, query);
+      settle(h);
+    } catch (e) {
+      if (mine !== route || my !== seq) return;
+      box.innerHTML = empty(svg(P.alert), "Couldn't search", e.message, '<button type="button" class="btn" data-act="retry-search">Try again</button>');
+      settle(h);
+    }
+  };
+  const lookup = query => {
+    clearTimeout(debounce);
+    const cached = searchCache.get(query);
+    if (cached) { seq++; box.innerHTML = results(cached, query); settle(h); return; }
+    const local = localFor(query);
+    box.innerHTML = pending(local && local.length ? local : null);
+    run(query);
+  };
+  const onQuery = () => {
+    const query = sq.value.trim();
+    sq.parentNode?.classList.toggle('has', !!sq.value);
+    clearTimeout(debounce);
+    setHash(query ? '#/search/' + encodeURIComponent(query) : '#/search');
+    if (!query) { seq++; box.innerHTML = idle(); settle(h); return; }
+    const cached = searchCache.get(query);
+    if (cached) { seq++; box.innerHTML = results(cached, query); settle(h); return; }
+    const local = localFor(query);
+    seq++;
+    box.innerHTML = pending(local && local.length ? local : null);
+    debounce = setTimeout(() => run(query), 170);
+  };
+  sq.oninput = onQuery;
+  sq.onkeydown = ev => {
+    if (ev.key !== 'Enter') return;
+    ev.preventDefault();
+    const query = sq.value.trim();
+    if (query) lookup(query);
+  };
+  viewActions = {
+    'clear-q': () => { sq.value = ''; sq.parentNode?.classList.toggle('has', false); sq.focus?.(); onQuery(); },
+    'retry-search': () => { const query = sq.value.trim(); if (query) lookup(query); },
+  };
+  sq.focus?.();
+  if (initial) { sq.parentNode?.classList.toggle('has', true); lookup(initial); }
+  else { box.innerHTML = idle(); settle(h); }
 }
-
 async function sources(query, title, tab, isLive = true) {
   frame(title, true, tab); stop();
   sideFilter = 'all';
   const mine = route;
-  let rows = [], revision, loading = true, problem = '', markup = '', request = 0;
-  let pressing = false;
+  let rows = [], revision, loading = true, problem = '', markup = '', request = 0, pressing = false;
+  const cls = r => r.failed ? 'fail' : r.status.startsWith('May lag') ? 'lag' : r.ok ? 'ok' : 'wait';
+  const row = (r, selected, disabled) => {
+    const st = cls(r);
+    return `<button type="button" class="row${selected === r.i ? ' active' : ''}" data-act="play" data-q="${esc(query)}" data-i="${r.i}" data-live="${isLive ? 1 : 0}" data-rev="${esc(revision)}"${disabled ? ' disabled' : ''}><span class="sdot ${st}"></span><span class="row-body"><span class="t">${esc(r.name)}</span><span class="s"><span class="st ${st}">${esc(r.status)}</span>${r.quality && r.quality !== '-' ? ' · ' + esc(r.quality) : ''}${r.side && r.side !== '-' ? ' · ' + esc(r.side) : ''}${!r.failed && r.detail ? ' · ' + esc(r.detail) : ''}</span></span>${svg(P.chev, 'chev')}</button>`;
+  };
   const render = () => {
     if (mine !== route || pressing) return;
     const hidden = rows.filter(r => r.hidden).length;
@@ -1109,12 +1432,16 @@ async function sources(query, title, tab, isLive = true) {
     const selected = playback?.revision === revision ? activeSourceIdx : null;
     let visible = rows.filter(r => showFailed || !r.hidden || r.i === selected);
     if (sideFilter !== 'all') visible = visible.filter(r => r.side === sideFilter);
-    const cls = row => row.failed ? 'fail' : row.status.startsWith('May lag') ? 'lag' : row.ok ? 'OK' : '';
-    const controls = `<div class="bar"><button onclick="refresh(true)" ${loading ? 'disabled' : ''}>Refresh</button>${sides.size > 1 ? `<button class="${sideFilter === 'all' ? 'tab on' : ''}" onclick="filterSources('all')">All</button>${[...sides].map(s => `<button class="${sideFilter === s ? 'tab on' : ''}" onclick="filterSources('${esc(s)}')">${esc(s)}</button>`).join('')}` : ''}<span class="spacer"></span>${isLive ? `<button class="${backupEnabled ? 'tab on' : ''}" onclick="toggleBackup()">Backup: ${backupEnabled ? 'on' : 'off'}</button>` : ''}</div>`;
-    const message = loading ? 'Finding sources…' : problem || (checking ? `Checking ${checking} ${checking === 1 ? 'source' : 'sources'}…` : '');
-    const next = controls + (message ? `<p class="muted" role="status">${esc(message)}</p>` : '')
-      + (visible.length ? visible.map(r => `<button class="row ${selected === r.i ? 'active' : ''}" ${loading ? 'disabled' : ''} onclick="play(${esc(JSON.stringify(query))}, ${r.i}, this, ${isLive}, '${revision}')"><div class="t">${esc(r.name)}</div><div class="s"><span class="${cls(r)}">${esc(r.status)}</span> · ${esc(r.quality)}${r.side !== '-' ? ' · ' + esc(r.side) : ''}${r.detail ? ' · ' + esc(r.detail) : ''}</div></button>`).join('') : !message ? '<p class="muted">No sources available.</p>' : '')
-      + (hidden ? `<button onclick="toggleFailed()">${showFailed ? 'Hide' : 'Show'} ${hidden} failed</button>` : '');
+    const busy = loading || checking > 0;
+    const controls = `<div class="toolbar"><button type="button" class="btn" data-act="refresh"${loading ? ' disabled' : ''}>${svg(P.refresh, busy ? 'spin' : '')}Refresh</button>${sides.size > 1 ? `<div class="seg"><button type="button" class="segb${sideFilter === 'all' ? ' on' : ''}" data-act="side" data-side="all" aria-pressed="${sideFilter === 'all'}">All</button>${[...sides].map(s => `<button type="button" class="segb${sideFilter === s ? ' on' : ''}" data-act="side" data-side="${esc(s)}" aria-pressed="${sideFilter === s}">${esc(s)}</button>`).join('')}</div>` : ''}${isLive ? `<button type="button" class="toggle${backupEnabled ? ' on' : ''}" data-act="backup" aria-pressed="${backupEnabled}"><span class="tdot"></span>Backup ${backupEnabled ? 'on' : 'off'}</button>` : ''}</div>`;
+    const note = loading ? 'Finding sources…' : checking ? `Checking ${checking} ${checking === 1 ? 'source' : 'sources'}…` : (problem && visible.length ? problem : '');
+    const body = visible.length
+      ? `<div class="list">${visible.map(r => row(r, selected, loading)).join('')}</div>`
+      : loading ? skeleton(4, 'dot')
+      : problem ? empty(svg(P.alert), 'Sources unavailable', problem, '<button type="button" class="btn" data-act="refresh">Try again</button>')
+      : empty(svg(P.alert), hidden ? 'No working sources' : 'No sources available', hidden ? 'Show the failed ones below, or refresh to check again.' : 'Nothing to play here right now. Try refreshing.');
+    const next = controls + `<div class="note${problem && !loading ? ' bad' : ''}" role="status">${esc(note)}</div>` + body
+      + (hidden ? `<button type="button" class="more" data-act="failed">${showFailed ? 'Hide' : 'Show'} ${hidden} failed</button>` : '');
     if (next !== markup) view.innerHTML = markup = next;
   };
   const load = async (force = false) => {
@@ -1126,9 +1453,7 @@ async function sources(query, title, tab, isLive = true) {
     try {
       const data = await api('api/sources?' + query + (force ? '&refresh=1' : ''));
       if (mine !== route || current !== request) return;
-      rows = data.sources;
-      revision = data.revision;
-      problem = '';
+      rows = data.sources; revision = data.revision; problem = '';
     } catch (err) {
       if (mine !== route || current !== request) return;
       problem = 'Could not load sources. ' + err.message;
@@ -1138,25 +1463,28 @@ async function sources(query, title, tab, isLive = true) {
     if (!problem && rows.some(r => r.checking)) timer = setTimeout(load, 2000);
   };
   const release = () => { if (pressing) { pressing = false; setTimeout(render, 0); } };
+  // Hold the last render while a finger is down so the tap still lands on the same button.
   view.onpointerdown = () => { pressing = true; };
   view.onpointerup = view.onpointercancel = view.onpointerleave = release;
-  window.refresh = load;
-  window.filterSources = side => { sideFilter = side; render(); };
-  window.toggleFailed = () => { showFailed = !showFailed; render(); };
-  window.toggleBackup = () => { backupEnabled = !backupEnabled; try { localStorage.setItem('backup', backupEnabled ? '1' : '0'); } catch (e) {} render(); };
+  viewActions = {
+    refresh: () => load(true),
+    side: el => { sideFilter = el.dataset.side || 'all'; render(); },
+    failed: () => { showFailed = !showFailed; render(); },
+    backup: () => { backupEnabled = !backupEnabled; try { localStorage.setItem('backup', backupEnabled ? '1' : '0'); } catch (e) {} render(); },
+  };
   load();
 }
-
 async function play(query, i, button, isLive = true, revision) {
   stop(); activeSourceIdx = i;
   for (const el of view.querySelectorAll('.row')) el.classList.remove('active');
   button.classList.add('active');
-  say('Opening ' + button.querySelector('.t').textContent + '...');
+  say('Opening ' + (button.querySelector?.('.t')?.textContent || 'source') + '...');
   const path = 'api/play?' + query + '&i=' + i + (revision ? '&revision=' + revision : '')
     + (isLive && !backupEnabled ? '&backup=0' : '');
   const session = playback = {path, isLive, revision, retries: 0, userPaused: false, restarting: false};
   try {
-    const [data, Hls] = await Promise.all([api(path), browserHls()]);
+    const hlsLoad = browserHls();
+    const data = await api(path);
     if (playback !== session) return;
     session.url = data.url;
     session.note = data.note;
@@ -1171,15 +1499,19 @@ async function play(query, i, button, isLive = true, revision) {
       if (track) track.src = data.subtitles;
     } else if (video.querySelectorAll) video.querySelectorAll('track').forEach(t => t.remove());
     if (progressive) video.src = data.url;
-    else if (Hls?.isSupported()) { session.Hls = Hls; startHls(session); }
-    else if (video.canPlayType('application/vnd.apple.mpegurl')) video.src = data.url;
-    else { say('This browser cannot play HLS video.'); return; }
-    jumpLiveBtn.style.display = isLive && !progressive ? 'inline-block' : 'none';
+    else {
+      const Hls = await hlsLoad;
+      if (playback !== session) return;
+      if (Hls?.isSupported()) { session.Hls = Hls; startHls(session); }
+      else if (video.canPlayType('application/vnd.apple.mpegurl')) video.src = data.url;
+      else { say('This browser cannot play HLS video.'); return; }
+    }
+    jumpLiveBtn.style.display = isLive && !progressive ? 'inline-flex' : 'none';
     playerWrap.style.display = 'block';
     requestPlayback(session);
-    scrollTo({top: 0, behavior: 'smooth'});
+    scrollTo({top: 0, behavior: reduceMotion() ? 'auto' : 'smooth'});
   } catch (e) {
-    if (playback === session) { say(e.message + ' Try another source.'); window.refresh?.(); }
+    if (playback === session) { say(e.message + ' Try another source.'); viewActions.refresh?.(); }
   }
 }
 video.addEventListener('error', () => {
@@ -1229,17 +1561,31 @@ video.addEventListener('timeupdate', () => {
   }
 });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) watchPlayback(playback); });
-
+document.addEventListener('click', ev => {
+  const el = ev.target?.closest?.('[data-act]');
+  if (!el) return;
+  const act = el.dataset.act;
+  if (act === 'play') { play(el.dataset.q, +el.dataset.i, el, el.dataset.live !== '0', el.dataset.rev || undefined); return; }
+  if (act === 'back') { if (route > 1) history.back(); else location.hash = '#/'; return; }
+  if (act === 'live') { jumpLive(); return; }
+  if (act === 'retry') { go(); return; }
+  viewActions[act]?.(el, ev);
+});
 function go() {
   route++; clearTimeout(timer); say('');
-  const parts = location.hash.replace(/^#\/?/, '').split('/');
+  const hash = location.hash;
+  if (lastHash !== null && lastHash !== hash && isList(lastHash)) scrollPos.set(lastHash, globalThis.scrollY || 0);
+  lastHash = hash;
+  const parts = hash.replace(/^#\/?/, '').split('/');
+  const detail = ['game', 'channel', 'replay'].includes(parts[0]);
+  if (detail || !scrollPos.has(hash)) scrollTo({top: 0, behavior: 'auto'});
   if (parts[0] === 'tv') return tvList();
   if (parts[0] === 'replays') return replaysView(parts[1]);
-  if (parts[0] === 'search') return searchView(parts[1] ? decodeURIComponent(parts[1]) : '');
+  if (parts[0] === 'search') return searchView(parts[1] ? dec(parts[1]) : '');
   if (parts[0] === 'league') return sports(parts[1], parts[2]);
-  if (parts[0] === 'game') return sources(`league=${parts[1]}&game=${parts[2]}` + (parts[3] ? `&day=${parts[3]}` : ''), 'Sources', 'sports', true);
-  if (parts[0] === 'channel') return sources('channel=' + parts[1], decodeURIComponent(parts[1]), 'tv', true);
-  if (parts[0] === 'replay') return sources('replay=' + parts[1], decodeURIComponent(parts[2] || 'Replay'), 'replays', false);
+  if (parts[0] === 'game') return sources('league=' + parts[1] + '&game=' + parts[2] + (parts[3] ? '&day=' + parts[3] : ''), titles.get(parts[1] + '/' + parts[2]) || 'Sources', 'sports', true);
+  if (parts[0] === 'channel') { const name = dec(parts[1]); return sources('channel=' + parts[1], name, 'tv', channelMap?.get(name)?.group !== 'shows'); }
+  if (parts[0] === 'replay') return sources('replay=' + parts[1], dec(parts[2] || 'Replay'), 'replays', false);
   return sports();
 }
 addEventListener('hashchange', go); go();

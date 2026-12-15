@@ -290,14 +290,14 @@ class MergeTest(unittest.TestCase):
         session, _ = self.drive_blip(backup_offset=500 * 90000)
         self.assertEqual(session.active, 1)
 
-    def test_relay_returns_from_a_different_encoder_once_the_next_segment_is_ready(self):
+    def test_relay_stays_on_a_different_encoder_backup_when_the_primary_recovers(self):
         server = relay.Relay()
         self.addCleanup(server.close)
         state = {'down': False, 'newest': 10, 'dates': True}
         fetch = self.shared_clock_session(server, state, backup_offset=500 * 90000)
         session = self.merged(fetch, server)
         session.RETURN_AFTER = 0
-        with patch.object(relay, '_download', side_effect=fetch) as download:
+        with patch.object(relay, '_download', side_effect=fetch):
             session.pump()
             state.update(down=True, newest=12)
             self.reload(session); self.reload(session)
@@ -306,16 +306,12 @@ class MergeTest(unittest.TestCase):
             state.update(down=False, newest=14)
             session.sources[0]['lagging'] = relay.time.monotonic()
             self.reload(session)
-            state['segments_down'] = True
+            session.sources[0]['up'] = relay.time.monotonic() - 1000
+            session.last_switch = relay.time.monotonic() - 1000
             self.assertIsNone(session.steer())
             self.assertEqual(session.active, 1)
-            state['segments_down'] = False
-            download.reset_mock()
-            session.pump(session.steer())
-            self.assertEqual([call.args[0] for call in download.call_args_list], ['https://primary.example/a013.ts'])
-            self.assertEqual((session.active, session.timeline.last.name), (0, 'a013.ts'))
-            self.assertIsNone(session.sources[0]['lagging'])
-            self.assertTrue(session.timeline.entries[-1][3])
+            session.pump()
+        self.assertEqual(session.timeline.last_source, 1)
 
     def test_relay_returns_by_shared_segment_name_without_discontinuity(self):
         server = relay.Relay()
@@ -341,11 +337,12 @@ class MergeTest(unittest.TestCase):
             session.sources[0]['lagging'] = relay.time.monotonic()
             self.reload(session)
             session.pump(session.steer())
-            self.assertEqual((session.active, session.timeline.last.name), (0, 'seg-013.ts'))
+            self.assertEqual((session.active, session.timeline.last.name), (0, 'seg-014.ts'))
             self.assertIsNone(session.sources[0]['lagging'])
             self.assertFalse(session.timeline.entries[-1][3])
+            self.assertFalse(session.timeline.entries[-2][3])
 
-    def test_relay_returns_from_lower_quality_different_encoder_aligned_by_clock_offset(self):
+    def test_a_lower_quality_different_encoder_backup_is_still_kept_after_failover(self):
         server = relay.Relay()
         self.addCleanup(server.close)
         state = {'down': False, 'newest': 10}
@@ -362,15 +359,13 @@ class MergeTest(unittest.TestCase):
             session.pump(session.steer())
             self.assertEqual(session.active, 1)
             self.assertIn(1, session.clock_offset)
-            last_num = int(session.timeline.last.name[1:4])
             state.update(down=False, newest=15)
             session.sources[0]['lagging'] = relay.time.monotonic()
             self.reload(session)
-            session.pump(session.steer())
-            self.assertEqual(session.active, 0)
-            self.assertIsNone(session.sources[0]['lagging'])
-            # Returns at the exact next moment rather than cutting back or jumping to the live edge (15).
-            self.assertEqual(int(session.timeline.last.name[1:4]), last_num + 1)
+            session.sources[0]['up'] = relay.time.monotonic() - 1000
+            session.last_switch = relay.time.monotonic() - 1000
+            self.assertIsNone(session.steer())
+            self.assertEqual(session.active, 1)
 
     def test_prepare_syncs_backup_master_playlist_variant_to_primary_height(self):
         server = relay.Relay()
@@ -410,8 +405,58 @@ class MergeTest(unittest.TestCase):
             session.sources[0]['lagging'] = relay.time.monotonic()
             self.reload(session)
             session.pump(session.steer())
-            self.assertEqual((session.active, session.timeline.last.name), (0, 'a013.ts'))
+            self.assertEqual((session.active, session.timeline.last.name), (0, 'a014.ts'))
             self.assertIsNone(session.sources[0]['lagging'])
+
+    def test_relay_returns_to_the_chosen_source_at_most_once_then_stays_on_the_backup(self):
+        server = relay.Relay()
+        self.addCleanup(server.close)
+        state = {'down': False, 'newest': 10}
+        fetch = self.shared_clock_session(server, state, backup_offset=0)
+        session = self.merged(fetch, server)
+        session.RETURN_AFTER = 0
+        with patch.object(relay, '_download', side_effect=fetch):
+            session.pump()
+            session.sources[0]['pace'] = [1.6]
+            session.steer(); self.assertEqual(session.active, 1)
+            session.pump()
+            self.assertIn(1, session.exact)
+            state['newest'] += 2
+            self.reload(session); self.reload(session)
+            session.sources[0]['up'] = relay.time.monotonic() - 1000
+            session.last_switch = relay.time.monotonic() - 1000
+            session.pump(session.steer())
+            self.assertEqual((session.active, session.returns), (0, 1))
+            session.sources[0]['pace'] = [1.6]
+            session.steer(); self.assertEqual(session.active, 1)
+            session.pump()
+            state['newest'] += 2
+            self.reload(session); self.reload(session)
+            session.sources[0]['up'] = relay.time.monotonic() - 1000
+            session.last_switch = relay.time.monotonic() - 1000
+            self.assertIsNone(session.steer())
+            self.assertEqual((session.active, session.returns), (1, 1))
+
+    def test_relay_does_not_oscillate_between_different_encoders_after_failover(self):
+        server = relay.Relay()
+        self.addCleanup(server.close)
+        state = {'down': False, 'newest': 10}
+        fetch = self.shared_clock_session(server, state, backup_offset=500 * 90000)
+        session = self.merged(fetch, server)
+        session.RETURN_AFTER = 0
+        active = []
+        with patch.object(relay, '_download', side_effect=fetch):
+            session.pump(); active.append(session.active)
+            for _ in range(3):
+                state.update(down=True, newest=state['newest'] + 2)
+                self.reload(session); self.reload(session)
+                session.pump(session.steer()); active.append(session.active)
+                state.update(down=False, newest=state['newest'] + 2)
+                self.reload(session); self.reload(session)
+                session.sources[0]['up'] = relay.time.monotonic() - 1000
+                session.last_switch = relay.time.monotonic() - 1000
+                session.pump(session.steer()); active.append(session.active)
+        self.assertEqual(active, [0, 1, 1, 1, 1, 1, 1])
 
     def test_pump_prefetches_planned_segments_in_parallel_and_commits_in_order(self):
         server = relay.Relay()
@@ -538,6 +583,30 @@ class BackupSelectionTest(unittest.TestCase):
                          ('http://127.0.0.1:1/m/x.m3u8', {}))
         self.assertEqual(app.stream_notes['http://127.0.0.1:1/m/x.m3u8'], ' Backup: B.')
 
+    def test_merge_backup_keeps_the_merged_session_while_backups_join(self):
+        app = self.make_app()
+        ready = concurrent.futures.Future(); ready.set_result(('https://b/live.m3u8', {}))
+        local = SimpleNamespace(add_merged=lambda sources: ('http://127.0.0.1:1/m/x.m3u8', 1), kept=lambda url: [0])
+        app.get_relay = lambda: local
+        self.assertEqual(app.merge_backup('https://a/live.m3u8', {}, [(ready, SimpleNamespace(source='B'))]),
+                         ('http://127.0.0.1:1/m/x.m3u8', {}))
+        self.assertNotIn('http://127.0.0.1:1/m/x.m3u8', app.stream_notes)
+
+    def test_merge_backup_skips_a_backup_that_resolves_to_the_same_stream(self):
+        app = self.make_app()
+        first, duplicate, other = concurrent.futures.Future(), concurrent.futures.Future(), concurrent.futures.Future()
+        first.set_result(('https://b/live.m3u8', {})); duplicate.set_result(('https://b/live.m3u8', {}))
+        other.set_result(('https://c/live.m3u8', {}))
+        offered = []
+        def add_merged(sources):
+            offered.append(sources); return 'http://127.0.0.1:1/m/x.m3u8', len(sources)
+        local = SimpleNamespace(add_merged=add_merged, kept=lambda url: [0, 1, 2])
+        app.get_relay = lambda: local
+        app.merge_backup('https://a/live.m3u8', {}, [(first, SimpleNamespace(source='B')),
+                                                     (duplicate, SimpleNamespace(source='C')),
+                                                     (other, SimpleNamespace(source='D'))])
+        self.assertEqual([url for url, _ in offered[0]], ['https://a/live.m3u8', 'https://b/live.m3u8', 'https://c/live.m3u8'])
+
 
 
 
@@ -567,7 +636,7 @@ class BackupChoiceTest(unittest.TestCase):
         clocks = {'main': 1000, 'other': 90_000, 'same': 1010}
         _, usable, session, kept, _ = self.prepared(['main', 'other', 'same'], names, clocks)
         self.assertEqual((usable, kept), (2, [0, 2]))
-        self.assertIn('same', session.sources[1]['url'])
+        self.assertIn('same', session.sources[session.kept[1]]['url'])
 
     def test_prefers_the_backup_sharing_segment_names(self):
         names = {'main': 'seg', 'other': 'x', 'mirror': 'seg'}
@@ -639,6 +708,128 @@ class BackupChoiceTest(unittest.TestCase):
         app.merge_backup('https://a/live.m3u8', {}, [(ready, SimpleNamespace(source='B')), (slow, SimpleNamespace(source='C'))], grace=.3)
         self.assertLess(relay.time.monotonic() - started, 2)
         self.assertEqual(len(offered[0]), 2)
+
+
+class AsyncBackupTest(unittest.TestCase):
+    """The primary starts on time; backups that miss the short window join while it plays."""
+
+    @staticmethod
+    def reload(session):
+        for index in range(len(session.sources)):
+            try: session.load(index)
+            except relay.urllib.error.URLError: session.sources[index]['failures'] += 1
+
+    def test_primary_starts_before_a_slow_backup_and_the_backup_joins_later(self):
+        server = relay.Relay(); self.addCleanup(server.close)
+        release = relay.threading.Event(); self.addCleanup(release.set)
+        def fetch(url, *args, **kwargs):
+            if 'backup' in url and url.endswith('.m3u8'):
+                release.wait(5)
+            if url.endswith('.m3u8'):
+                return ('\n'.join(['#EXTM3U', '#EXT-X-TARGETDURATION:2', '#EXT-X-MEDIA-SEQUENCE:0'] +
+                                  [f'#EXTINF:2,\nseg-{n:03d}.ts' for n in range(6)]) + '\n').encode()
+            return ts_with_pts(int(url[-6:-3]) * 180000)
+        with patch.object(relay, '_download', side_effect=fetch), patch.object(relay.Merged, 'PREPARE_WAIT', .2), \
+                patch.object(relay.Merged, 'start'):
+            started = relay.time.monotonic()
+            url, usable = server.add_merged([('https://primary.example/live.m3u8', {}),
+                                             ('https://backup.example/live.m3u8', {})], minimum=1)
+            elapsed = relay.time.monotonic() - started
+            session = next(iter(server.merged.values()))
+            self.assertLess(elapsed, 1)
+            self.assertEqual((usable, session.kept), (1, [0]))
+            release.set()
+            self.assertEqual(session.wait_backups(3), 2)
+            self.assertEqual(session.kept, [0, 1])
+        self.assertTrue(url.endswith('.m3u8'))
+
+    def test_a_backup_that_misses_the_start_window_joins_and_fails_over(self):
+        server = relay.Relay(); self.addCleanup(server.close)
+        state = {'down': False, 'newest': 10, 'delay': True}
+        def fetch(url, *args, **kwargs):
+            if 'backup' in url and url.endswith('.m3u8') and state['delay']:
+                relay.time.sleep(.35); state['delay'] = False
+            if 'primary' in url and state['down']: raise relay.urllib.error.URLError('down')
+            if url.endswith('.m3u8'):
+                lines = ['#EXTM3U', '#EXT-X-TARGETDURATION:2', f'#EXT-X-MEDIA-SEQUENCE:{state["newest"] - 7}']
+                for n in range(state['newest'] - 7, state['newest'] + 1):
+                    lines.extend(['#EXTINF:2,', f'seg-{n:03d}.ts'])
+                return ('\n'.join(lines) + '\n').encode()
+            return ts_with_pts(int(url[-6:-3]) * 180000)
+        with patch.object(relay, '_download', side_effect=fetch), patch.object(relay.Merged, 'PREPARE_WAIT', .15), \
+                patch.object(relay.Merged, 'start'):
+            url, usable = server.add_merged([('https://primary.example/live.m3u8', {}),
+                                             ('https://backup.example/live.m3u8', {})], minimum=1)
+            session = next(iter(server.merged.values()))
+            self.assertEqual((usable, session.kept), (1, [0]))
+            self.assertEqual(session.wait_backups(3), 2)
+            self.assertEqual(session.kept, [0, 1])
+            with patch.object(relay, '_download', side_effect=fetch):
+                session.pump()
+                state.update(down=True, newest=12)
+                self.reload(session); self.reload(session)
+                session.pump(session.steer())
+        self.assertEqual((session.active, session.timeline.last.name), (1, 'seg-012.ts'))
+        self.assertTrue(url.endswith('.m3u8'))
+
+    def test_a_late_backup_with_longer_segments_raises_the_target_duration(self):
+        server = relay.Relay(); self.addCleanup(server.close)
+        def fetch(url, *args, **kwargs):
+            if url.endswith('.m3u8'):
+                if 'backup' in url:
+                    relay.time.sleep(.35)
+                    return b'#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:6,\nb0.ts\n#EXTINF:6,\nb1.ts\n'
+                return b'#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2,\na0.ts\n#EXTINF:2,\na1.ts\n'
+            return ts_with_pts(180000)
+        with patch.object(relay, '_download', side_effect=fetch), patch.object(relay.Merged, 'PREPARE_WAIT', .15), \
+                patch.object(relay.Merged, 'start'):
+            _, usable = server.add_merged([('https://primary.example/live.m3u8', {}),
+                                           ('https://backup.example/live.m3u8', {})], minimum=1)
+            session = next(iter(server.merged.values()))
+            self.assertEqual((usable, session.kept, session.timeline.target), (1, [0], 2))
+            self.assertEqual(session.wait_backups(3), 2)
+            self.assertEqual(session.kept, [0, 1])
+            self.assertEqual(session.timeline.target, 6)
+
+    def test_prepare_bounds_the_primary_playlist_load(self):
+        server = relay.Relay(); self.addCleanup(server.close)
+        seen = []
+        original = relay.Merged._try_load
+        def spy(session, index, timeout=None, attempts=None):
+            seen.append((index, timeout, attempts))
+            return original(session, index, timeout, attempts)
+        def fetch(url, *args, **kwargs):
+            if url.endswith('.m3u8'):
+                return b'#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2,\nseg-001.ts\n'
+            return ts_with_pts(180000)
+        with patch.object(relay, '_download', side_effect=fetch), patch.object(relay.Merged, '_try_load', spy), \
+                patch.object(relay.Merged, 'start'):
+            server.add_merged([('https://primary.example/live.m3u8', {}),
+                               ('https://backup.example/live.m3u8', {})], minimum=1)
+        self.assertEqual(seen[0], (0, relay.Merged.PRIMARY_TIMEOUT, 1))
+        self.assertEqual(seen[1], (1, None, 1))
+
+    def test_merge_backup_promotes_a_resolved_backup_when_the_selected_playlist_fails(self):
+        app = BackupSelectionTest.make_app(self)
+        server = relay.Relay(); self.addCleanup(server.close)
+        def fetch(url, *args, **kwargs):
+            if 'primary' in url: raise relay.urllib.error.URLError('down')
+            if url.endswith('.m3u8'):
+                return b'#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2,\nseg-001.ts\n'
+            return ts_with_pts(180000)
+        futures = []
+        for host, name in (('backup', 'B'), ('other', 'C')):
+            future = concurrent.futures.Future(); future.set_result((f'https://{host}.example/live.m3u8', {}))
+            futures.append((future, SimpleNamespace(source=name)))
+        app.get_relay = lambda: server
+        with patch.object(relay, '_download', side_effect=fetch), patch.object(relay.Merged, 'start'):
+            merged, headers = app.merge_backup('https://primary.example/live.m3u8', {}, futures)
+            session = next(iter(server.merged.values()))
+        self.assertTrue(merged and merged.endswith('.m3u8'))
+        self.assertEqual(app.stream_notes[merged], ' Fallback: B. Backups: C.')
+        self.assertEqual([source['url'] for source in session.sources],
+                         ['https://backup.example/live.m3u8', 'https://other.example/live.m3u8'])
+        self.assertEqual(session.kept, [0, 1])
 
 
 class RelayServerTests(unittest.TestCase):
