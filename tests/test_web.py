@@ -395,6 +395,26 @@ class PhoneHTTPTests(unittest.TestCase):
 
 
 class PhonePlayerScriptTests(unittest.TestCase):
+    def test_served_dashboard_parses_without_new_tv_incompatible_syntax(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node not available')
+        script = re.search(r'<script>(.*)</script>', web.PAGE, re.S).group(1)
+        # Stock Node ships Acorn. Keep a year ceiling on syntax in the *served*
+        # script; executing it in current Node alone cannot catch these errors.
+        check = """
+const fs = require('fs');
+let acorn;
+try { acorn = require('internal/deps/acorn/acorn/dist/acorn'); }
+catch (e) { process.exit(77); }
+acorn.parse(fs.readFileSync(0, 'utf8'), {ecmaVersion: 2017});
+"""
+        result = subprocess.run([node, '--expose-internals', '-e', check],
+                                input=script, text=True, capture_output=True, timeout=10)
+        if result.returncode == 77:
+            self.skipTest('bundled Acorn not available')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_retry_runs_when_paused_by_failure_but_stops_on_user_pause(self):
         node = shutil.which('node')
         if not node:
@@ -420,7 +440,8 @@ function makeElement(id) {
     ended: false,
     error: null,
     currentTime: 10,
-    classList: { toggle() {} },
+    classList: { add() {}, remove() {} },
+    setAttribute() {},
     querySelector() { return null; },
     addEventListener(name, fn) { (listeners[name] ||= []).push(fn); },
     emit(name, ev = {}) { for (const fn of (listeners[name] || [])) fn(ev); },
@@ -499,11 +520,10 @@ const sandbox = {
   document: {
     getElementById: id => elements[id],
     createElement: () => ({ remove() {} }),
-    head: { append(s) { sandbox.window.Hls = FakeHls; s.onload(); } },
+    head: { appendChild(s) { sandbox.window.Hls = FakeHls; s.onload(); } },
   },
   window: {},
   navigator: { userAgent: 'Mozilla/5.0 Chrome/131.0' },
-  localStorage: { getItem() { return 'nba'; }, setItem() {} },
   location: { hash: '' },
   MediaError: { MEDIA_ERR_NETWORK: 2 },
   fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve([]) }),
@@ -514,10 +534,13 @@ const sandbox = {
   console,
 };
 sandbox.window = sandbox;
+Object.defineProperty(sandbox, 'localStorage', { get() { throw new Error('Storage disabled'); } });
 vm.createContext(sandbox);
 vm.runInContext(pageScript, sandbox);
 
 (async () => {
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(elements.games.innerHTML, /No live or upcoming games/, 'schedule must boot with storage blocked');
   // 1. Fatal HLS error when media element is paused from stream failure (not user pause) must retry.
   sandbox.fetch = () => Promise.resolve({ ok: true, json: () => Promise.resolve({url: '/secret/p/a.m3u8', note: ''}) });
   const btn = { querySelector: () => ({ textContent: 'Stream 1' }), classList: { add() {}, remove() {} } };

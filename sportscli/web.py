@@ -758,48 +758,69 @@ PAGE = r'''<!doctype html>
 <link rel="manifest" href="manifest.json">
 <title>Sports CLI</title>
 <style>
-:root{--bg:#0b0d10;--panel:#15191e;--line:#262c33;--text:#e8ecf0;--muted:#8b949e;--accent:#4aa3ff;--good:#3fb950;--warn:#d29922;--bad:#f85149}
 *{box-sizing:border-box}
 a{color:inherit;text-decoration:none}
-body{margin:0;background:var(--bg);color:var(--text);font:16px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+html{background:#0b0d10}
+body{margin:0;background:#0b0d10;color:#e8ecf0;font:16px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
   padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
-header{position:sticky;top:0;z-index:2;background:rgba(11,13,16,.94);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
-.hdr{max-width:820px;margin:0 auto;padding:10px 16px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+header,main{display:block}
+header{position:sticky;top:0;z-index:2;background:rgba(11,13,16,.94);backdrop-filter:blur(8px);border-bottom:1px solid #262c33}
+.hdr{max-width:820px;margin:0 auto;padding:10px 16px;display:flex;align-items:center;flex-wrap:wrap}
 header h1{font-size:17px;margin:0;flex:1;min-width:90px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-button,.tab{font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:7px 11px;cursor:pointer;font-size:14px}
+button,.tab{display:inline-block;font:inherit;color:#e8ecf0;background:#15191e;border:1px solid #262c33;border-radius:10px;padding:7px 11px;cursor:pointer;font-size:14px}
 button:hover,.tab:hover{border-color:#3a434d}
-.tab.on{background:var(--accent);border-color:var(--accent);color:#fff}
-.logout-form{margin:0;display:inline-flex}
+.tab.on{background:#4aa3ff;border-color:#4aa3ff;color:#0b0d10}
+.hdr .tab,.hdr #back{margin:2px 6px 2px 0}
+.logout-form{margin:0;display:inline-block}
+a:focus,button:focus,input:focus,video:focus{outline:3px solid #4aa3ff;outline-offset:2px}
 #back{display:none}
 main{max-width:820px;margin:0 auto;padding:12px 16px 40px}
-.chips{display:flex;gap:8px;overflow-x:auto;padding-bottom:8px;margin-bottom:8px;scrollbar-width:none}
+.chips{white-space:nowrap;overflow-x:auto;padding-bottom:8px;margin-bottom:8px;scrollbar-width:none}
 .chips::-webkit-scrollbar{display:none}
-.chips button{white-space:nowrap}
-.bar{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap}
+.chips .tab,.bar > *{margin-right:8px}
+.bar{display:flex;align-items:center;margin-bottom:10px;flex-wrap:wrap}
 .bar .spacer{flex:1}
 .date-label{font-weight:600;font-size:15px;min-width:110px;text-align:center}
-.row{display:block;width:100%;text-align:left;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:0 0 8px;color:var(--text)}
-.row.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.row{display:block;width:100%;text-align:left;background:#15191e;border:1px solid #262c33;border-radius:12px;padding:12px 14px;margin:0 0 8px;color:#e8ecf0}
+.row.active{border-color:#4aa3ff;box-shadow:0 0 0 1px #4aa3ff}
 .row .t{font-weight:600}
-.row .s{color:var(--muted);font-size:14px;margin-top:2px}
-.live{color:var(--bad);font-weight:700;font-size:12px;margin-right:6px;letter-spacing:.03em}
-.sec{font-size:13px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;margin:16px 0 8px}
-.Smooth,.OK{color:var(--good)}.lag{color:var(--warn)}.fail{color:var(--bad)}
-input{width:100%;font:inherit;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px}
+.row .s{color:#a1aab4;font-size:14px;margin-top:2px}
+.live{color:#f85149;font-weight:700;font-size:12px;margin-right:6px;letter-spacing:.03em}
+.sec{font-size:13px;font-weight:700;color:#a1aab4;text-transform:uppercase;letter-spacing:.05em;margin:16px 0 8px}
+.Smooth,.OK{color:#3fb950}.lag{color:#d29922}.fail{color:#f85149}
+input{width:100%;font:inherit;color:#e8ecf0;background:#15191e;border:1px solid #262c33;border-radius:10px;padding:10px 12px;margin-bottom:10px}
 #player-wrap{display:none;margin-bottom:10px}
 video{width:100%;background:#000;border-radius:12px;aspect-ratio:16/9;display:block;margin-bottom:8px}
-#status{color:var(--muted);font-size:14px;margin:6px 0 10px;min-height:1em}
-.muted{color:var(--muted)}
+#status{color:#a1aab4;font-size:14px;margin:6px 0 10px;min-height:1em}
+.muted{color:#a1aab4}
+@media (min-width:800px) and (min-height:480px){
+  body{font-size:20px}
+  .hdr,main{max-width:1200px}
+  header h1{font-size:24px}
+  button,.tab,.row{padding:12px 16px}
+  button,.tab,.row .s{font-size:16px}
+}
 </style></head><body>
 <header><div class="hdr"><button id="back" onclick="history.back()">&larr;</button><h1 id="title">Sports</h1>
 <a class="tab" id="tab-sports" href="#/">Sports</a><a class="tab" id="tab-tv" href="#/tv">TV</a><a class="tab" id="tab-replays" href="#/replays">Replays</a><a class="tab" id="tab-search" href="#/search">Search</a><!--LOGOUT--></div></header>
-<main><div id="player-wrap"><video id="video" controls playsinline autoplay></video><div class="bar"><button id="jump-live" onclick="jumpLive()">Jump to live</button></div></div><div id="status"></div><div id="view"></div></main>
+<main><div id="player-wrap"><video id="video" controls playsinline autoplay></video><div class="bar"><button id="jump-live" onclick="jumpLive()">Jump to live</button></div></div><div id="status" role="status">If this message stays here, this browser could not start Sports CLI. Try reloading or using another browser.</div><div id="view"></div></main>
 <script>
 const view = document.getElementById('view'), statusLine = document.getElementById('status'), video = document.getElementById('video'), playerWrap = document.getElementById('player-wrap'), jumpLiveBtn = document.getElementById('jump-live');
 let hls = null, timer = null, channels = null, replayLeagues = null, showFailed = false, sideFilter = 'all', route = 0;
-let backupEnabled = localStorage.getItem('backup') !== '0';
+// Some embedded browsers disable storage for a site. Preferences are optional.
+function readPreference(key) {
+  try { return window.localStorage.getItem(key); } catch (e) { return null; }
+}
+function writePreference(key, value) {
+  try { window.localStorage.setItem(key, value); } catch (e) {}
+}
+function scrollSelectedChip(chips) {
+  const selected = chips.querySelector('.on');
+  if (selected) chips.scrollLeft += selected.getBoundingClientRect().left - chips.getBoundingClientRect().left;
+}
+let backupEnabled = readPreference('backup') !== '0';
 let playback = null, activeSourceIdx = null;
-const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 async function api(path) {
   const r = await fetch(path); const data = await r.json().catch(() => ({error: 'Bad reply'}));
   if (!r.ok) throw new Error(data.error || r.status); return data;
@@ -812,8 +833,8 @@ function browserHls() {
     const script = document.createElement('script');
     script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js';
     script.onload = () => resolve(window.Hls);
-    script.onerror = () => { script.remove(); hlsLibrary = null; resolve(null); };
-    document.head.append(script);
+    script.onerror = () => { script.parentNode.removeChild(script); hlsLibrary = null; resolve(null); };
+    document.head.appendChild(script);
   });
   return hlsLibrary;
 }
@@ -821,7 +842,9 @@ function frame(title, back, tab) {
   document.getElementById('title').textContent = title;
   document.getElementById('back').style.display = back ? 'block' : 'none';
   for (const name of ['sports', 'tv', 'replays', 'search']) {
-    document.getElementById('tab-' + name).classList.toggle('on', tab === name);
+    const link = document.getElementById('tab-' + name);
+    if (tab === name) { link.classList.add('on'); link.setAttribute('aria-current', 'page'); }
+    else { link.classList.remove('on'); link.removeAttribute('aria-current'); }
   }
 }
 function cancelRetry(session) {
@@ -840,21 +863,22 @@ function stop() {
 function clearHls() {
   const previous = hls;
   hls = null;
-  previous?.destroy();
+  if (previous) previous.destroy();
 }
 function say(text) { statusLine.textContent = text || ''; }
 function requestPlayback(session) {
-  video.play().catch(error => {
+  const started = video.play();
+  if (started && started.catch) started.catch(error => {
     if (playback === session && error.name === 'NotAllowedError') say('Tap play to continue.');
   });
 }
 function jumpLive() {
   if (hls && hls.liveSyncPosition) { video.currentTime = hls.liveSyncPosition; }
-  else if (video.seekable?.length) { video.currentTime = video.seekable.end(video.seekable.length - 1); }
+  else if (video.seekable && video.seekable.length) { video.currentTime = video.seekable.end(video.seekable.length - 1); }
 }
 function todayStr() {
   const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return `${d.getFullYear()}-${('0' + (d.getMonth() + 1)).slice(-2)}-${('0' + d.getDate()).slice(-2)}`;
 }
 function shiftDay(dayStr, delta) {
   const [y, m, d] = dayStr.split('-').map(Number);
@@ -917,16 +941,16 @@ function startHls(session) {
 }
 
 async function sports(league, day) {
-  league = league || localStorage.getItem('league') || 'nba';
+  league = league || readPreference('league') || 'nba';
   day = day || todayStr();
-  try { localStorage.setItem('league', league); } catch (e) {}
+  writePreference('league', league);
   frame('Sports', false, 'sports'); stop();
-  view.innerHTML = `<div class="chips"></div><div class="bar"><a href="#/league/${league}/${shiftDay(day, -1)}"><button>&lsaquo; Prev</button></a><span class="date-label">${esc(formatDay(day))}</span><a href="#/league/${league}/${shiftDay(day, 1)}"><button>Next &rsaquo;</button></a><span class="spacer"></span>${day !== todayStr() ? `<a href="#/league/${league}"><button>Today</button></a>` : ''}</div><div id="games" class="muted">Loading games...</div>`;
+  view.innerHTML = `<div class="chips"></div><div class="bar"><a class="tab" href="#/league/${league}/${shiftDay(day, -1)}">&lsaquo; Prev</a><span class="date-label">${esc(formatDay(day))}</span><a class="tab" href="#/league/${league}/${shiftDay(day, 1)}">Next &rsaquo;</a><span class="spacer"></span>${day !== todayStr() ? `<a class="tab" href="#/league/${league}">Today</a>` : ''}</div><div id="games" class="muted">Loading games...</div>`;
   const chips = view.querySelector('.chips'), list = document.getElementById('games'), mine = route;
   api('api/leagues').then(leagues => {
     if (mine !== route) return;
-    chips.innerHTML = leagues.map(l => `<a href="#/league/${l.id}/${day}"><button class="${l.id === league ? 'tab on' : ''}">${esc(l.name)}</button></a>`).join('');
-    chips.querySelector('.on')?.scrollIntoView({inline: 'center', block: 'nearest'});
+    chips.innerHTML = leagues.map(l => `<a class="tab${l.id === league ? ' on' : ''}" href="#/league/${l.id}/${day}">${esc(l.name)}</a>`).join('');
+    scrollSelectedChip(chips);
   }).catch(() => { if (mine === route) chips.textContent = 'Could not load leagues.'; });
   try {
     const games = await api('api/games?league=' + encodeURIComponent(league) + '&day=' + encodeURIComponent(day)); if (mine !== route) return;
@@ -959,9 +983,9 @@ async function replaysView(league) {
   const chips = view.querySelector('.chips'), box = document.getElementById('rep'), mine = route;
   try { replayLeagues = replayLeagues || await api('api/replay_leagues'); } catch (e) { box.textContent = 'Could not load replay leagues.'; return; }
   if (mine !== route) return;
-  league = league || (replayLeagues[0]?.id || 'nba');
-  chips.innerHTML = replayLeagues.map(l => `<a href="#/replays/${l.id}"><button class="${l.id === league ? 'tab on' : ''}">${esc(l.name)}</button></a>`).join('');
-  chips.querySelector('.on')?.scrollIntoView({inline: 'center', block: 'nearest'});
+  league = league || (replayLeagues.length ? replayLeagues[0].id : 'nba');
+  chips.innerHTML = replayLeagues.map(l => `<a class="tab${l.id === league ? ' on' : ''}" href="#/replays/${l.id}">${esc(l.name)}</a>`).join('');
+  scrollSelectedChip(chips);
   try {
     const items = await api('api/replays?league=' + encodeURIComponent(league)); if (mine !== route) return;
     box.className = '';
@@ -982,13 +1006,13 @@ async function searchView(initial) {
     try {
       const res = await api('api/search?q=' + encodeURIComponent(q)); if (mine !== route) return;
       let html = '';
-      if (res.games?.length) {
+      if (res.games && res.games.length) {
         html += '<div class="sec">Live &amp; Upcoming</div>' + res.games.map(g => `<a class="row" href="#/game/${g.league}/${g.id}"><div class="t">${g.state === 'live' ? '<span class="live">LIVE</span>' : ''}${esc(g.title)}</div><div class="s">${esc(g.league.toUpperCase())} · ${new Date(g.start).toLocaleString([], {weekday:'short', hour:'numeric', minute:'2-digit'})}${g.tv ? ' · ' + esc(g.tv) : ''}</div></a>`).join('');
       }
-      if (res.channels?.length) {
+      if (res.channels && res.channels.length) {
         html += '<div class="sec">Channels</div>' + res.channels.map(c => `<a class="row" href="#/channel/${encodeURIComponent(c.name)}"><div class="t">${esc(c.name)}</div><div class="s">${c.count} source${c.count === 1 ? '' : 's'}</div></a>`).join('');
       }
-      if (res.replays?.length) {
+      if (res.replays && res.replays.length) {
         html += '<div class="sec">Replays</div>' + res.replays.map(r => `<a class="row" href="#/replay/${encodeURIComponent(r.id)}/${encodeURIComponent(r.title)}"><div class="t">${esc(r.title)}</div><div class="s">${esc(r.day)} · ${r.count} source${r.count === 1 ? '' : 's'}</div></a>`).join('');
       }
       box.className = '';
@@ -1022,13 +1046,13 @@ async function sources(query, title, tab, isLive = true) {
     if (rows.some(r => r.status === 'Checking')) timer = setTimeout(() => draw(false), 2000);
   };
   window.refresh = (force = false) => { clearTimeout(timer); draw(force); };
-  window.toggleBackup = () => { backupEnabled = !backupEnabled; try { localStorage.setItem('backup', backupEnabled ? '1' : '0'); } catch (e) {} refresh(); };
+  window.toggleBackup = () => { backupEnabled = !backupEnabled; writePreference('backup', backupEnabled ? '1' : '0'); refresh(); };
   draw(false);
 }
 
 async function play(query, i, button, isLive = true) {
   stop(); activeSourceIdx = i;
-  for (const el of view.querySelectorAll('.row')) el.classList.remove('active');
+  Array.prototype.forEach.call(view.querySelectorAll('.row'), el => el.classList.remove('active'));
   button.classList.add('active');
   say('Opening ' + button.querySelector('.t').textContent + '...');
   const session = playback = {retries: 0, userPaused: false, restarting: false};
@@ -1038,7 +1062,7 @@ async function play(query, i, button, isLive = true) {
     if (playback !== session) return;
     session.url = data.url;
     session.note = data.note;
-    if (Hls?.isSupported()) { session.Hls = Hls; startHls(session); }
+    if (Hls && Hls.isSupported()) { session.Hls = Hls; startHls(session); }
     else if (video.canPlayType('application/vnd.apple.mpegurl')) video.src = data.url;
     else { say('This browser cannot play HLS video.'); return; }
     jumpLiveBtn.style.display = isLive ? 'inline-block' : 'none';
@@ -1050,7 +1074,7 @@ async function play(query, i, button, isLive = true) {
   }
 }
 video.addEventListener('error', () => {
-  if (!playback?.url || hls || !video.error) return;
+  if (!playback || !playback.url || hls || !video.error) return;
   if (video.error.code === MediaError.MEDIA_ERR_NETWORK) retryPlayback(playback, true);
   else say('The player stopped. Try another source.');
 });
@@ -1063,14 +1087,14 @@ video.addEventListener('play', () => {
   if (playback) playback.userPaused = false;
 });
 video.addEventListener('playing', () => {
-  if (!playback?.url) return;
+  if (!playback || !playback.url) return;
   playback.started = true;
   playback.userPaused = false;
   say('Playing' + (playback.note ? '. ' + playback.note : '.'));
 });
 video.addEventListener('timeupdate', () => {
-  if (!playback?.retries || video.paused) return;
-  playback.healthySince ??= video.currentTime;
+  if (!playback || !playback.retries || video.paused) return;
+  if (playback.healthySince == null) playback.healthySince = video.currentTime;
   if (video.currentTime - playback.healthySince >= 15) playback.retries = 0;
 });
 
@@ -1086,6 +1110,9 @@ function go() {
   if (parts[0] === 'replay') return sources('replay=' + parts[1], decodeURIComponent(parts[2] || 'Replay'), 'replays', false);
   return sports();
 }
-addEventListener('hashchange', go); go();
+function renderRoute() {
+  Promise.resolve().then(go).catch(() => say('Sports CLI could not open this page. Try reloading or choosing another tab.'));
+}
+addEventListener('hashchange', renderRoute); renderRoute();
 </script></body></html>
 '''
