@@ -88,6 +88,7 @@ def password_routes(token):
         Route('GET', f'/{token}/', SESSION, 'exact'),
         Route('GET', f'/{token}/index.html', SESSION, 'exact'),
         Route('GET', f'/{token}/manifest.json', SESSION, 'exact'),
+        Route('GET', f'/{token}/tv-compat.js', SESSION, 'exact'),
         Route('GET', f'/{token}/p/', SESSION, 'prefix'),
         Route('GET', f'/{token}/tv/', STREAM, 'prefix'),
         Route('GET', f'/{token}/media/', SESSION, 'prefix'),
@@ -852,11 +853,19 @@ def start(config, host='0.0.0.0', port=PORT):
             query = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
             try:
                 if path in ('', 'index.html'):
-                    page = PAGE
+                    browser, legacy = tv_browser(self.headers.get('User-Agent', ''))
+                    page = PAGE.replace('<!--BROWSER-->', browser)
+                    if legacy or query.get('tv') == '1':
+                        head, _, rest = page.partition('<script>')
+                        _, _, tail = rest.partition('</script>')
+                        page = head + '<script src="tv-compat.js"></script>' + tail
                     logout = LOGOUT.replace('__CSRF__', auth.csrf_for(self.session)) if auth.enabled else ''
                     page = page.replace('<!--LOGOUT-->', logout)
                     return self.reply(200, page.encode(), 'text/html; charset=utf-8', compress=True)
                 if path == 'manifest.json': return self.reply(200, MANIFEST.encode(), 'application/manifest+json')
+                if path == 'tv-compat.js':
+                    with open(__file__.rsplit('/', 1)[0] + '/tv-compat.js', 'rb') as compat:
+                        return self.reply(200, compat.read(), 'application/javascript; charset=utf-8', compress=True)
                 if path.startswith('media/'):
                     return self.serve_media(urllib.parse.unquote(path[len('media/'):]))
                 if path.startswith('p/'):
@@ -919,6 +928,21 @@ def lan_address():
 MANIFEST = json.dumps({'name': 'Sports CLI', 'short_name': 'Sports', 'display': 'standalone',
                        'background_color': '#0b0d10', 'theme_color': '#0b0d10', 'start_url': '.'})
 
+def tv_browser(agent):
+    """Show only the reported browser family and major version; do not log the header."""
+    agent = agent[:512]
+    tv = bool(re.search(r'web0s|webos|netcast|tizen|smart[- ]?tv|hbbtv|viera|bravia', agent, re.I))
+    for pattern, name, min_major in [
+        (r'(?:Chrome|Chromium)/([0-9]{1,3})\b', 'Chromium', 70),
+        (r'Firefox/([0-9]{1,3})\b', 'Firefox', 63),
+        (r'Version/([0-9]{1,3})\b[^\n]*Safari/', 'Safari', 13),
+    ]:
+        match = re.search(pattern, agent)
+        if match:
+            return name + ' ' + match.group(1), tv or int(match.group(1)) < min_major
+    return ('Smart TV browser' if tv else 'Browser version not reported'), True
+
+
 PAGE = r'''<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
@@ -933,25 +957,26 @@ PAGE = r'''<!doctype html>
 <style>
 :root{color-scheme:dark;--bg:#0b0d10;--surface:#14171c;--surface2:#1c2128;--line:rgba(255,255,255,.08);--line2:rgba(255,255,255,.15);--text:#eef1f5;--muted:#9aa3af;--faint:#6b7480;--accent:#6aa6ff;--accent-soft:rgba(106,166,255,.14);--ok:#5fd08a;--warn:#e6b450;--bad:#ff6b6b;--ease-out:cubic-bezier(.23,1,.32,1)}
 *,*::before,*::after{box-sizing:border-box}
-html{-webkit-tap-highlight-color:transparent;-webkit-text-size-adjust:100%;overscroll-behavior-y:none}
-body{margin:0;background:var(--bg);color:var(--text);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+html{background:#0b0d10;-webkit-tap-highlight-color:transparent;-webkit-text-size-adjust:100%;overscroll-behavior-y:none}
+body{margin:0;background:#0b0d10;background:var(--bg);color:#eef1f5;color:var(--text);font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
 a{color:inherit;text-decoration:none;touch-action:manipulation;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;touch-action:manipulation;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 svg{display:block}
 h1{margin:0}
 input{font:inherit}
+a:focus,button:focus,input:focus,video:focus{outline:2px solid #6aa6ff;outline-offset:2px}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .ico{width:20px;height:20px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 .chev{width:18px;height:18px;color:var(--faint)}
 header{position:sticky;top:0;z-index:30;padding-top:env(safe-area-inset-top,0px);background:rgba(11,13,16,.82);backdrop-filter:blur(20px) saturate(160%);-webkit-backdrop-filter:blur(20px) saturate(160%);border-bottom:1px solid rgba(255,255,255,.06)}
 .hdr{max-width:680px;margin:0 auto;display:flex;align-items:center;gap:6px;min-height:54px;padding:8px 16px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
 h1#title{flex:1;min-width:0;font-size:20px;font-weight:650;letter-spacing:-.015em;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.icon{display:none;width:38px;height:38px;place-items:center;border-radius:999px;color:var(--text);margin-left:-8px;transition:transform 140ms var(--ease-out),background-color 140ms var(--ease-out)}
+.icon{display:none;width:38px;height:38px;align-items:center;justify-content:center;place-items:center;border-radius:999px;color:var(--text);margin-left:-8px;transition:transform 140ms var(--ease-out),background-color 140ms var(--ease-out)}
 .icon:active{transform:scale(.9);background:rgba(255,255,255,.07)}
 .logout-form{display:flex;margin:0;flex:none}
 .logout-form .tab{display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:0 12px;border-radius:999px;border:1px solid var(--line);background:transparent;color:var(--muted);font-size:12.5px;font-weight:600;transition:transform 140ms var(--ease-out),background-color 140ms var(--ease-out),color 140ms var(--ease-out)}
 .logout-form .tab:active{transform:scale(.96);background:rgba(255,255,255,.06)}
-main{max-width:680px;margin:0 auto;padding:12px 16px calc(96px + env(safe-area-inset-bottom,0px));padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+main{display:block;max-width:680px;margin:0 auto;padding:12px 16px 96px;padding:12px 16px calc(96px + env(safe-area-inset-bottom,0px));padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
 .chips{display:flex;gap:8px;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:none;padding:2px 0 12px;margin:0}
 .chips::-webkit-scrollbar{display:none}
 @media (min-width:560px){.chips{flex-wrap:wrap;overflow:visible}}
@@ -961,7 +986,7 @@ main{max-width:680px;margin:0 auto;padding:12px 16px calc(96px + env(safe-area-i
 .chipmsg{font-size:13px;color:var(--muted);padding:8px 2px}
 .datebar{display:flex;align-items:center;gap:8px;margin:0 0 12px}
 .date-label{flex:1;text-align:center;font-size:14px;font-weight:600;letter-spacing:-.005em;font-variant-numeric:tabular-nums;white-space:nowrap}
-.datebar .icon{display:grid;width:38px;height:38px;margin:0;background:var(--surface);border:1px solid var(--line);color:var(--text)}
+.datebar .icon{display:inline-flex;display:grid;width:38px;height:38px;margin:0;background:var(--surface);border:1px solid var(--line);color:var(--text)}
 .datebar .icon .ico{width:18px;height:18px}
 .datebar .icon:active{transform:scale(.92);background:var(--surface2)}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:38px;padding:0 12px;border-radius:999px;border:1px solid var(--line);background:var(--surface);color:var(--text);font-size:13.5px;font-weight:600;white-space:nowrap;transition:transform 140ms var(--ease-out),background-color 140ms var(--ease-out),border-color 140ms var(--ease-out),color 140ms var(--ease-out)}
@@ -976,10 +1001,10 @@ main{max-width:680px;margin:0 auto;padding:12px 16px calc(96px + env(safe-area-i
 .search input::placeholder{color:var(--faint)}
 .search input:focus{border-color:rgba(106,166,255,.55);box-shadow:0 0 0 3px rgba(106,166,255,.15)}
 .search input::-webkit-search-cancel-button,.search input::-webkit-search-decoration{-webkit-appearance:none;display:none}
-.search .clear{display:none;position:absolute;right:6px;top:50%;width:34px;height:34px;margin-top:-17px;place-items:center;border-radius:999px;color:var(--muted);transition:transform 140ms var(--ease-out),background-color 140ms var(--ease-out)}
+.search .clear{display:none;position:absolute;right:6px;top:50%;width:34px;height:34px;margin-top:-17px;align-items:center;justify-content:center;place-items:center;border-radius:999px;color:var(--muted);transition:transform 140ms var(--ease-out),background-color 140ms var(--ease-out)}
 .search .clear:active{transform:scale(.9);background:rgba(255,255,255,.06)}
 .search .clear .ico{width:16px;height:16px}
-.search.has .clear{display:grid}
+.search.has .clear{display:inline-flex;display:grid}
 .sec{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin:0;padding:18px 4px 8px;font-size:11.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
 .sec>span:first-child{white-space:nowrap}
 .sec-note{min-width:0;font-size:11.5px;font-weight:500;letter-spacing:.01em;text-transform:none;color:var(--muted);opacity:.95;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -992,7 +1017,7 @@ main{max-width:680px;margin:0 auto;padding:12px 16px calc(96px + env(safe-area-i
 .row-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px}
 .t{font-size:15.5px;font-weight:600;line-height:1.3;letter-spacing:-.005em;overflow-wrap:anywhere}
 .s{font-size:13px;line-height:1.35;color:var(--muted);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.tile{width:40px;height:40px;border-radius:11px;display:grid;place-items:center;flex:none}
+.tile{width:40px;height:40px;border-radius:11px;display:flex;display:grid;align-items:center;justify-content:center;place-items:center;flex:none}
 .tile .ico{width:20px;height:20px}
 .tile.sh{background:var(--accent-soft);color:#9dc0ff}
 .tile.sh .ico{fill:currentColor;stroke:none}
@@ -1019,7 +1044,7 @@ main{max-width:680px;margin:0 auto;padding:12px 16px calc(96px + env(safe-area-i
 .more:active{transform:scale(.985);background:var(--surface2)}
 .hint{font-size:12.5px;line-height:1.45;color:var(--muted);opacity:.9;text-align:center;margin:12px 4px 0;overflow-wrap:anywhere}
 .empty{display:flex;flex-direction:column;align-items:center;text-align:center;padding:38px 18px;gap:6px}
-.empty-ico{width:48px;height:48px;border-radius:15px;background:var(--surface);border:1px solid var(--line);display:grid;place-items:center;color:var(--muted);margin-bottom:6px}
+.empty-ico{width:48px;height:48px;border-radius:15px;background:var(--surface);border:1px solid var(--line);display:flex;display:grid;align-items:center;justify-content:center;place-items:center;color:var(--muted);margin-bottom:6px}
 .empty-ico .ico{width:22px;height:22px}
 .empty strong{font-size:15px;font-weight:600;letter-spacing:-.005em;overflow-wrap:anywhere}
 .empty p{font-size:13.5px;line-height:1.45;color:var(--muted);max-width:34ch;margin:0;overflow-wrap:anywhere}
@@ -1041,8 +1066,8 @@ video{display:block;width:100%;aspect-ratio:16/9;background:#000;border-radius:1
 #status{font-size:13px;line-height:1.4;color:var(--muted);margin:8px 2px 10px}
 #status:empty{display:none}
 .tabs{position:fixed;left:0;right:0;bottom:0;z-index:30;padding-bottom:env(safe-area-inset-bottom,0px);background:rgba(11,13,16,.86);backdrop-filter:blur(20px) saturate(160%);-webkit-backdrop-filter:blur(20px) saturate(160%);border-top:1px solid rgba(255,255,255,.07)}
-.tabs-in{max-width:680px;margin:0 auto;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));padding-left:max(6px,env(safe-area-inset-left,0px));padding-right:max(6px,env(safe-area-inset-right,0px))}
-.tabs .tab{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;min-height:54px;padding:9px 0 7px;color:#87909d;font-size:11px;font-weight:600;letter-spacing:.01em;border-radius:12px;transition:color 140ms var(--ease-out),transform 140ms var(--ease-out)}
+.tabs-in{max-width:680px;margin:0 auto;display:flex;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));padding-left:max(6px,env(safe-area-inset-left,0px));padding-right:max(6px,env(safe-area-inset-right,0px))}
+.tabs .tab{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;min-height:54px;padding:9px 0 7px;color:#87909d;font-size:11px;font-weight:600;letter-spacing:.01em;border-radius:12px;transition:color 140ms var(--ease-out),transform 140ms var(--ease-out)}
 .tabs .tab .ico{width:22px;height:22px}
 .tabs .tab.on{color:var(--text)}
 .tabs .tab.on .ico{color:var(--accent)}
@@ -1072,6 +1097,18 @@ video{display:block;width:100%;aspect-ratio:16/9;background:#000;border-radius:1
 @media (prefers-reduced-transparency:reduce){
 header,.tabs{background:var(--bg);backdrop-filter:none;-webkit-backdrop-filter:none}
 }
+@media (min-width:800px) and (min-height:480px){
+ .hdr,main,.tabs-in{max-width:1120px}
+ .tabs .tab{font-size:15px;min-height:62px}
+ h1#title{font-size:24px}
+ .row .t{font-size:18px}.row .s{font-size:15px}
+}
+@supports not (color:var(--text)){
+ .list,.chip,.btn,.search input,.empty-ico,.more{background:#14171c;border-color:#30363d;color:#eef1f5}
+ .chip.on,.segb.on{background:#eef1f5;color:#0b0d10}
+ .row,.tabs .tab.on{color:#eef1f5}
+ .s,.hint,.sec,.empty p,#status,.logout-form .tab{color:#a1aab4}
+}
 </style></head><body>
 <header><div class="hdr">
 <button type="button" id="back" class="icon" data-act="back" aria-label="Back"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg></button>
@@ -1080,7 +1117,7 @@ header,.tabs{background:var(--bg);backdrop-filter:none;-webkit-backdrop-filter:n
 </div></header>
 <main>
 <div id="player-wrap"><video id="video" controls playsinline autoplay x-webkit-airplay="allow"></video><button type="button" id="jump-live" data-act="live"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6"/></svg>Jump to live</button></div>
-<div id="status" role="status" aria-live="polite"></div>
+<div id="status" role="status" aria-live="polite">Starting Sports CLI. If this stays here, try <a style="text-decoration:underline" href="?tv=1">TV compatibility mode</a>. Browser: <!--BROWSER-->.</div>
 <div id="view"></div>
 </main>
 <nav class="tabs" aria-label="Sections"><div class="tabs-in">
@@ -1092,10 +1129,20 @@ header,.tabs{background:var(--bg);backdrop-filter:none;-webkit-backdrop-filter:n
 <script>
 const view = document.getElementById('view'), statusLine = document.getElementById('status'), video = document.getElementById('video'), playerWrap = document.getElementById('player-wrap'), jumpLiveBtn = document.getElementById('jump-live');
 let hls = null, timer = null, channels = null, channelMap = null, leagues = null, replayLeagues = null, showFailed = false, sideFilter = 'all', route = 0, tvQuery = '';
-let backupEnabled = localStorage.getItem('backup') !== '0';
+function readPreference(key) {
+  try { return window.localStorage.getItem(key); } catch (e) { return null; }
+}
+function writePreference(key, value) {
+  try { window.localStorage.setItem(key, value); } catch (e) {}
+}
+function scrollSelectedChip(chips) {
+  const selected = chips.querySelector('.on');
+  if (selected) chips.scrollLeft += selected.getBoundingClientRect().left - chips.getBoundingClientRect().left;
+}
+let backupEnabled = readPreference('backup') !== '0';
 let playback = null, activeSourceIdx = null, viewActions = {}, lastHash = null;
 const searchCache = new Map(), titles = new Map(), scrollPos = new Map();
-const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const dec = s => { try { return decodeURIComponent(s || ''); } catch (e) { return s || ''; } };
 const P = {
   back: '<path d="m15 6-6 6 6 6"/>',
@@ -1110,7 +1157,7 @@ const P = {
   refresh: '<path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/>',
 };
 const svg = (p, cls = '') => `<svg class="ico${cls ? ' ' + cls : ''}" viewBox="0 0 24 24" aria-hidden="true">${p}</svg>`;
-const reduceMotion = () => globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true;
+const reduceMotion = () => typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 const fmt = n => Number(n).toLocaleString();
 const when = iso => new Date(iso).toLocaleString([], {weekday: 'short', hour: 'numeric', minute: '2-digit'});
 const matchChannels = raw => {
@@ -1121,8 +1168,11 @@ const matchChannels = raw => {
 const RETRY = '<button type="button" class="btn" data-act="retry">Try again</button>';
 const CLEAR = '<button type="button" class="btn" data-act="clear-q">Clear search</button>';
 async function api(path) {
-  const r = await fetch(path, {signal: globalThis.AbortSignal?.timeout?.(50000)});
-  if (r.redirected && new URL(r.url).pathname === '/login') {
+  const timeout = window.AbortSignal && typeof window.AbortSignal.timeout === 'function';
+  const r = typeof window.fetch === 'function'
+    ? await window.fetch(path, timeout ? {signal: window.AbortSignal.timeout(50000)} : undefined)
+    : await legacyGet(path);
+  if (r.redirected && /\/login(?:[?#]|$)/.test(r.url)) {
     throw new Error('Your session expired. Reload the page and sign in again.');
   }
   const data = await r.json().catch(() => {
@@ -1130,26 +1180,45 @@ async function api(path) {
   });
   if (!r.ok) throw new Error(data.error || r.status); return data;
 }
+// Use only our existing relative, authenticated API routes.
+function legacyGet(path) {
+  return new Promise((resolve, reject) => {
+    if (!/^api\//.test(path)) { reject(new Error('Invalid API path.')); return; }
+    const request = new XMLHttpRequest();
+    request.open('GET', path, true);
+    request.timeout = 50000;
+    request.onload = () => resolve({
+      ok: request.status >= 200 && request.status < 300,
+      status: request.status,
+      redirected: !!request.responseURL,
+      url: request.responseURL,
+      json: () => Promise.resolve().then(() => JSON.parse(request.responseText)),
+    });
+    request.onerror = request.ontimeout = () => reject(new Error('Could not reach Sports CLI.'));
+    request.send();
+  });
+}
 let hlsLibrary;
+function nativeHls() { return video.canPlayType('application/vnd.apple.mpegurl') || video.canPlayType('application/x-mpegurl'); }
 function browserHls() {
   const safari = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Safari\//.test(navigator.userAgent) && !/Chrome|Chromium|Android/.test(navigator.userAgent));
-  if (safari) return Promise.resolve(null);
+  if (safari || nativeHls()) return Promise.resolve(null);
   if (!hlsLibrary) hlsLibrary = new Promise(resolve => {
     const script = document.createElement('script');
     script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js';
     script.onload = () => resolve(window.Hls);
-    script.onerror = () => { script.remove(); hlsLibrary = null; resolve(null); };
-    document.head.append(script);
+    script.onerror = () => { script.parentNode.removeChild(script); hlsLibrary = null; resolve(null); };
+    document.head.appendChild(script);
   });
   return hlsLibrary;
 }
 function frame(title, back, tab) {
   document.getElementById('title').textContent = title;
-  document.getElementById('back').style.display = back ? 'grid' : 'none';
+  document.getElementById('back').style.display = back ? 'inline-flex' : 'none';
   for (const name of ['sports', 'tv', 'replays', 'search']) {
     const el = document.getElementById('tab-' + name);
     el.classList.toggle('on', tab === name);
-    el.setAttribute?.('aria-current', tab === name ? 'page' : 'false');
+    el.setAttribute('aria-current', tab === name ? 'page' : 'false');
   }
 }
 function cancelRetry(session) {
@@ -1170,11 +1239,12 @@ function stop() {
 function clearHls() {
   const previous = hls;
   hls = null;
-  previous?.destroy();
+  if (previous) previous.destroy();
 }
 function say(text) { statusLine.textContent = text || ''; }
 function requestPlayback(session) {
-  video.play().catch(error => {
+  const started = video.play();
+  if (started && started.catch) started.catch(error => {
     if (playback === session && error.name === 'NotAllowedError') {
       session.userPaused = true;
       cancelRetry(session);
@@ -1190,7 +1260,7 @@ function streamUrl(session) {
   return wireless() && session.tvUrl ? session.tvUrl : session.url;
 }
 function watchPlayback(session) {
-  if (playback !== session || !session?.url || session.userPaused || session.retryTimer ||
+  if (playback !== session || !session || !session.url || session.userPaused || session.retryTimer ||
       session.resolving || document.hidden || video.ended) return;
   clearTimeout(session.stallTimer);
   // The TV plays the stream, not this page: reloading here would end AirPlay.
@@ -1202,14 +1272,18 @@ function watchPlayback(session) {
 }
 function jumpLive() {
   if (hls && hls.liveSyncPosition) { video.currentTime = hls.liveSyncPosition; }
-  else if (video.seekable?.length) { video.currentTime = video.seekable.end(video.seekable.length - 1); }
+  else if (video.seekable && video.seekable.length) { video.currentTime = video.seekable.end(video.seekable.length - 1); }
 }
 function todayStr() {
-  const date = new Intl.DateTimeFormat('en', {
+  const now = new Date();
+  if (typeof Intl === 'undefined' || !Intl.DateTimeFormat) {
+    return now.getFullYear() + '-' + ('0' + (now.getMonth() + 1)).slice(-2) + '-' + ('0' + now.getDate()).slice(-2);
+  }
+  const date = new Intl.DateTimeFormat('en-US', {
     timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
-  }).formatToParts();
-  const parts = Object.fromEntries(date.map(({type, value}) => [type, value]));
-  return `${parts.year}-${parts.month}-${parts.day}`;
+  });
+  const [month, day, year] = date.format(now).split('/');
+  return `${year}-${month}-${day}`;
 }
 function shiftDay(dayStr, delta) {
   const [y, m, d] = dayStr.split('-').map(Number);
@@ -1255,7 +1329,7 @@ function retryPlayback(session, restart, renew = false) {
       let data;
       try {
         data = await api(session.path + alternate);
-      } catch {
+      } catch (e) {
       } finally {
         session.resolving = false;
       }
@@ -1297,7 +1371,7 @@ const skeleton = (n, kind = '') => `<div class="list sklist" aria-hidden="true">
 const chipsSkeleton = () => [64, 52, 74, 58].map(w => `<span class="sk skchip" style="width:${w}px"></span>`).join('');
 const chipsHtml = (items, active, href) => items.map(l => `<a class="chip${l.id === active ? ' on' : ''}" href="${href(l)}">${esc(l.name)}</a>`).join('');
 const channelRow = c => {
-  const shows = c.group === 'shows', n = c.count ?? 1;
+  const shows = c.group === 'shows', n = c.count == null ? 1 : c.count;
   const meta = shows ? (n === 1 ? 'Episode' : n + ' episodes') : n + ' source' + (n === 1 ? '' : 's');
   return `<a class="row" href="#/channel/${encodeURIComponent(c.name)}"><span class="tile ${shows ? 'sh' : 'ch'}">${shows ? svg(P.play) : svg(P.tv)}</span><span class="row-body"><span class="t">${esc(c.name)}</span><span class="s">${meta}</span></span>${svg(P.chev, 'chev')}</a>`;
 };
@@ -1308,14 +1382,14 @@ function settle(hash) {
   const y = scrollPos.get(hash);
   if (y == null) return;
   scrollPos.delete(hash);
-  scrollTo({top: y, behavior: 'auto'});
+  scrollTo(0, y);
 }
 const setHash = hash => { try { history.replaceState(null, '', hash); lastHash = location.hash; } catch (e) {} };
 async function sports(league, day) {
   const today = todayStr();
-  league = league || localStorage.getItem('league') || 'nba';
+  league = league || readPreference('league') || 'nba';
   day = /^\d{4}-\d{2}-\d{2}$/.test(day || '') ? day : today;
-  try { localStorage.setItem('league', league); } catch (e) {}
+  writePreference('league', league);
   frame('Sports', false, 'sports'); stop();
   viewActions = {};
   const h = location.hash, mine = route;
@@ -1323,12 +1397,12 @@ async function sports(league, day) {
     + `<div class="datebar"><a class="icon" href="#/league/${league}/${shiftDay(day, -1)}" aria-label="Previous day">${svg(P.back)}</a><span class="date-label">${esc(formatDay(day))}</span><a class="icon" href="#/league/${league}/${shiftDay(day, 1)}" aria-label="Next day">${svg(P.chev)}</a>${day !== today ? `<a class="btn sm" href="#/league/${league}">Today</a>` : ''}</div>`
     + `<div id="games">${skeleton(3)}</div>`;
   const chips = view.querySelector('.chips'), list = document.getElementById('games');
-  if (leagues) chips.querySelector('.on')?.scrollIntoView({inline: 'center', block: 'nearest'});
+  if (leagues) scrollSelectedChip(chips);
   else api('api/leagues').then(data => {
     if (mine !== route) return;
     leagues = data;
     chips.innerHTML = chipsHtml(leagues, league, l => `#/league/${l.id}/${day}`);
-    chips.querySelector('.on')?.scrollIntoView({inline: 'center', block: 'nearest'});
+    scrollSelectedChip(chips);
   }).catch(() => { if (mine === route) chips.innerHTML = '<span class="chipmsg">Could not load leagues.</span>'; });
   try {
     const games = await api('api/games?league=' + encodeURIComponent(league) + '&day=' + encodeURIComponent(day));
@@ -1347,7 +1421,7 @@ async function tvList() {
   const h = location.hash, mine = route;
   view.innerHTML = `<div class="search">${svg(P.search)}<input id="q" type="search" placeholder="Search channels and shows" aria-label="Search channels and shows" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="search"><button type="button" class="clear" data-act="clear-q" aria-label="Clear search">${svg(P.x)}</button></div><div id="ch"></div>`;
   const q = document.getElementById('q'), box = document.getElementById('ch');
-  q.value = tvQuery; q.parentNode?.classList.toggle('has', !!tvQuery);
+  q.value = tvQuery; q.parentNode.classList.toggle('has', !!tvQuery);
   let showLimit = 30, liveLimit = 60;
   const draw = () => {
     if (mine !== route || !channels) return;
@@ -1374,17 +1448,17 @@ async function tvList() {
     box.innerHTML = html;
   };
   const reset = () => { showLimit = 30; liveLimit = 60; };
-  q.oninput = () => { reset(); tvQuery = q.value; q.parentNode?.classList.toggle('has', !!q.value); draw(); };
+  q.oninput = () => { reset(); tvQuery = q.value; q.parentNode.classList.toggle('has', !!q.value); draw(); };
   viewActions = {
-    'clear-q': () => { q.value = ''; tvQuery = ''; reset(); q.parentNode?.classList.toggle('has', false); q.focus?.(); draw(); },
-    'tv-more': el => { if (el.dataset.k === 's') showLimit = Math.min(showLimit + 30, 300); else liveLimit = Math.min(liveLimit + 60, 300); draw(); },
+    'clear-q': () => { q.value = ''; tvQuery = ''; reset(); q.parentNode.classList.toggle('has', false); q.focus(); draw(); },
+    'tv-more': el => { if (el.getAttribute('data-k') === 's') showLimit = Math.min(showLimit + 30, 300); else liveLimit = Math.min(liveLimit + 60, 300); draw(); },
   };
   if (channels) { draw(); settle(h); return; }
   box.innerHTML = skeleton(5, 'tile');
   try {
     const data = await api('api/channels');
     if (mine !== route) return;
-    channels = data.map(c => ({...c, lc: c.name.toLowerCase()}));
+    channels = data.map(c => Object.assign({}, c, {lc: c.name.toLowerCase()}));
     channelMap = new Map(channels.map(c => [c.name, c]));
   } catch (e) {
     if (mine === route) { box.innerHTML = empty(svg(P.alert), "Couldn't load channels", e.message, RETRY); settle(h); }
@@ -1396,7 +1470,7 @@ async function replaysView(league) {
   frame('Replays', false, 'replays'); stop();
   viewActions = {};
   const h = location.hash, mine = route;
-  view.innerHTML = `<div class="chips">${replayLeagues ? chipsHtml(replayLeagues, league || replayLeagues[0]?.id, l => `#/replays/${l.id}`) : chipsSkeleton()}</div><div id="rep">${skeleton(4)}</div>`;
+  view.innerHTML = `<div class="chips">${replayLeagues ? chipsHtml(replayLeagues, league || (replayLeagues[0] && replayLeagues[0].id), l => `#/replays/${l.id}`) : chipsSkeleton()}</div><div id="rep">${skeleton(4)}</div>`;
   const chips = view.querySelector('.chips'), box = document.getElementById('rep');
   try {
     if (!replayLeagues) replayLeagues = await api('api/replay_leagues');
@@ -1405,9 +1479,9 @@ async function replaysView(league) {
     return;
   }
   if (mine !== route) return;
-  league = league || replayLeagues[0]?.id || 'nba';
+  league = league || (replayLeagues[0] && replayLeagues[0].id) || 'nba';
   chips.innerHTML = chipsHtml(replayLeagues, league, l => `#/replays/${l.id}`);
-  chips.querySelector('.on')?.scrollIntoView({inline: 'center', block: 'nearest'});
+  scrollSelectedChip(chips);
   try {
     const items = await api('api/replays?league=' + encodeURIComponent(league));
     if (mine !== route) return;
@@ -1427,7 +1501,7 @@ async function searchView(initial) {
   const sq = document.getElementById('sq'), box = document.getElementById('sr');
   let seq = 0, debounce = null;
   const idle = () => empty(svg(P.search), 'Find anything', 'Search teams, games, channels, or replays.');
-  const known = c => channelMap?.get(c.name) || c;
+  const known = c => (channelMap && channelMap.get(c.name)) || c;
   const localFor = query => channels ? matchChannels(query).slice(0, 40) : null;
   const results = (res, query) => {
     let html = '';
@@ -1464,7 +1538,7 @@ async function searchView(initial) {
   };
   const onQuery = () => {
     const query = sq.value.trim();
-    sq.parentNode?.classList.toggle('has', !!sq.value);
+    sq.parentNode.classList.toggle('has', !!sq.value);
     clearTimeout(debounce);
     setHash(query ? '#/search/' + encodeURIComponent(query) : '#/search');
     if (!query) { seq++; box.innerHTML = idle(); settle(h); return; }
@@ -1483,11 +1557,11 @@ async function searchView(initial) {
     if (query) lookup(query);
   };
   viewActions = {
-    'clear-q': () => { sq.value = ''; sq.parentNode?.classList.toggle('has', false); sq.focus?.(); onQuery(); },
+    'clear-q': () => { sq.value = ''; sq.parentNode.classList.toggle('has', false); sq.focus(); onQuery(); },
     'retry-search': () => { const query = sq.value.trim(); if (query) lookup(query); },
   };
-  sq.focus?.();
-  if (initial) { sq.parentNode?.classList.toggle('has', true); lookup(initial); }
+  sq.focus();
+  if (initial) { sq.parentNode.classList.toggle('has', true); lookup(initial); }
   else { box.innerHTML = idle(); settle(h); }
 }
 async function sources(query, title, tab, isLive = true) {
@@ -1505,7 +1579,7 @@ async function sources(query, title, tab, isLive = true) {
     const hidden = rows.filter(r => r.hidden).length;
     const checking = rows.filter(r => r.checking).length;
     const sides = new Set(rows.map(r => r.side).filter(s => s && s !== '-'));
-    const selected = playback?.revision === revision ? activeSourceIdx : null;
+    const selected = playback && playback.revision === revision ? activeSourceIdx : null;
     let visible = rows.filter(r => showFailed || !r.hidden || r.i === selected);
     if (sideFilter !== 'all') visible = visible.filter(r => r.side === sideFilter);
     const busy = loading || checking > 0;
@@ -1546,15 +1620,15 @@ async function sources(query, title, tab, isLive = true) {
     refresh: () => load(true),
     side: el => { sideFilter = el.dataset.side || 'all'; render(); },
     failed: () => { showFailed = !showFailed; render(); },
-    backup: () => { backupEnabled = !backupEnabled; try { localStorage.setItem('backup', backupEnabled ? '1' : '0'); } catch (e) {} render(); },
+    backup: () => { backupEnabled = !backupEnabled; writePreference('backup', backupEnabled ? '1' : '0'); render(); },
   };
   load();
 }
 async function play(query, i, button, isLive = true, revision) {
   stop(); activeSourceIdx = i;
-  for (const el of view.querySelectorAll('.row')) el.classList.remove('active');
+  Array.prototype.forEach.call(view.querySelectorAll('.row'), el => el.classList.remove('active'));
   button.classList.add('active');
-  say('Opening ' + (button.querySelector?.('.t')?.textContent || 'source') + '...');
+  say('Opening ' + ((button.querySelector('.t') || {}).textContent || 'source') + '...');
   const path = 'api/play?' + query + '&i=' + i + (revision ? '&revision=' + revision : '')
     + (isLive && !backupEnabled ? '&backup=0' : '');
   const session = playback = {path, isLive, revision, retries: 0, userPaused: false, restarting: false};
@@ -1574,25 +1648,25 @@ async function play(query, i, button, isLive = true, revision) {
         video.appendChild(track);
       }
       if (track) track.src = data.subtitles;
-    } else if (video.querySelectorAll) video.querySelectorAll('track').forEach(t => t.remove());
+    } else if (video.querySelectorAll) Array.prototype.forEach.call(video.querySelectorAll('track'), t => video.removeChild(t));
     if (progressive) video.src = streamUrl(session);
     else {
       const Hls = await hlsLoad;
       if (playback !== session) return;
-      if (Hls?.isSupported()) { session.Hls = Hls; startHls(session); }
-      else if (video.canPlayType('application/vnd.apple.mpegurl')) video.src = streamUrl(session);
+      if (Hls && Hls.isSupported()) { session.Hls = Hls; startHls(session); }
+      else if (nativeHls()) video.src = streamUrl(session);
       else { say('This browser cannot play HLS video.'); return; }
     }
     jumpLiveBtn.style.display = isLive && !progressive ? 'inline-flex' : 'none';
     playerWrap.style.display = 'block';
     requestPlayback(session);
-    scrollTo({top: 0, behavior: reduceMotion() ? 'auto' : 'smooth'});
+    scrollTo(0, 0);
   } catch (e) {
-    if (playback === session) { say(e.message + ' Try another source.'); viewActions.refresh?.(); }
+    if (playback === session) { say(e.message + ' Try another source.'); if (viewActions.refresh) viewActions.refresh(); }
   }
 }
 video.addEventListener('error', () => {
-  if (!playback?.url || hls || !video.error) return;
+  if (!playback || !playback.url || hls || !video.error) return;
   if (video.error.code === MediaError.MEDIA_ERR_NETWORK) retryPlayback(playback, true);
   else say('The player stopped. Try another source.');
 });
@@ -1607,7 +1681,7 @@ video.addEventListener('play', () => {
   watchPlayback(playback);
 });
 video.addEventListener('playing', () => {
-  if (!playback?.url) return;
+  if (!playback || !playback.url) return;
   playback.started = true;
   playback.userPaused = false;
   cancelRetry(playback);
@@ -1616,24 +1690,24 @@ video.addEventListener('playing', () => {
 });
 for (const event of ['waiting', 'stalled']) {
   video.addEventListener(event, () => {
-    if (!playback?.url || playback.userPaused || playback.retryTimer || playback.resolving) return;
+    if (!playback || !playback.url || playback.userPaused || playback.retryTimer || playback.resolving) return;
     say('Buffering…');
     if (!playback.stallTimer) watchPlayback(playback);
   });
 }
 video.addEventListener('loadedmetadata', () => {
-  if (playback?.resumeAt > 0) {
+  if (playback && playback.resumeAt > 0) {
     video.currentTime = playback.resumeAt;
     delete playback.resumeAt;
   }
 });
 video.addEventListener('timeupdate', () => {
-  if (!playback?.url || video.paused || video.currentTime === playback.position) return;
+  if (!playback || !playback.url || video.paused || video.currentTime === playback.position) return;
   playback.position = video.currentTime;
   if (playback.retryTimer && !playback.probing) cancelRetry(playback);
   watchPlayback(playback);
   if (playback.retries) {
-    playback.healthySince ??= video.currentTime;
+    if (playback.healthySince == null) playback.healthySince = video.currentTime;
     if (video.currentTime - playback.healthySince >= 15) playback.retries = 0;
   }
 });
@@ -1654,32 +1728,36 @@ video.addEventListener('webkitcurrentplaybacktargetiswirelesschanged', playbackT
 video.remote?.addEventListener?.('connect', playbackTargetChanged);
 video.remote?.addEventListener?.('disconnect', playbackTargetChanged);
 document.addEventListener('click', ev => {
-  const el = ev.target?.closest?.('[data-act]');
+  let el = ev.target;
+  while (el && (!el.getAttribute || !el.getAttribute('data-act'))) el = el.parentNode;
   if (!el) return;
-  const act = el.dataset.act;
-  if (act === 'play') { play(el.dataset.q, +el.dataset.i, el, el.dataset.live !== '0', el.dataset.rev || undefined); return; }
+  const act = el.getAttribute('data-act');
+  if (act === 'play') { play(el.getAttribute('data-q'), +el.getAttribute('data-i'), el, el.getAttribute('data-live') !== '0', el.getAttribute('data-rev') || undefined); return; }
   if (act === 'back') { if (route > 1) history.back(); else location.hash = '#/'; return; }
   if (act === 'live') { jumpLive(); return; }
   if (act === 'retry') { go(); return; }
-  viewActions[act]?.(el, ev);
+  if (viewActions[act]) viewActions[act](el, ev);
 });
 function go() {
   route++; clearTimeout(timer); say('');
   const hash = location.hash;
-  if (lastHash !== null && lastHash !== hash && isList(lastHash)) scrollPos.set(lastHash, globalThis.scrollY || 0);
+  if (lastHash !== null && lastHash !== hash && isList(lastHash)) scrollPos.set(lastHash, window.scrollY || 0);
   lastHash = hash;
   const parts = hash.replace(/^#\/?/, '').split('/');
   const detail = ['game', 'channel', 'replay'].includes(parts[0]);
-  if (detail || !scrollPos.has(hash)) scrollTo({top: 0, behavior: 'auto'});
+  if (detail || !scrollPos.has(hash)) scrollTo(0, 0);
   if (parts[0] === 'tv') return tvList();
   if (parts[0] === 'replays') return replaysView(parts[1]);
   if (parts[0] === 'search') return searchView(parts[1] ? dec(parts[1]) : '');
   if (parts[0] === 'league') return sports(parts[1], parts[2]);
   if (parts[0] === 'game') return sources('league=' + parts[1] + '&game=' + parts[2] + (parts[3] ? '&day=' + parts[3] : ''), titles.get(parts[1] + '/' + parts[2]) || 'Sources', 'sports', true);
-  if (parts[0] === 'channel') { const name = dec(parts[1]); return sources('channel=' + parts[1], name, 'tv', channelMap?.get(name)?.group !== 'shows'); }
+  if (parts[0] === 'channel') { const name = dec(parts[1]); return sources('channel=' + parts[1], name, 'tv', (channelMap && channelMap.get(name) || {}).group !== 'shows'); }
   if (parts[0] === 'replay') return sources('replay=' + parts[1], dec(parts[2] || 'Replay'), 'replays', false);
   return sports();
 }
-addEventListener('hashchange', go); go();
+function renderRoute() {
+  Promise.resolve().then(go).catch(() => say('Sports CLI could not open this page. Try reloading or choosing another tab.'));
+}
+addEventListener('hashchange', renderRoute); renderRoute();
 </script></body></html>
 '''

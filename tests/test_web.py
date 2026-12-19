@@ -519,7 +519,7 @@ const sandbox = {
     addEventListener() {},
     getElementById: id => elements[id],
     createElement: () => ({ remove() {} }),
-    head: { append(s) { sandbox.window.Hls = FakeHls; s.onload(); } },
+    head: { append(s) { sandbox.window.Hls = FakeHls; s.onload(); }, appendChild(s) { this.append(s); } },
   },
   window: {},
   navigator: { userAgent: 'Mozilla/5.0 Chrome/131.0' },
