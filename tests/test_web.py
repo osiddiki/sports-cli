@@ -458,6 +458,8 @@ const elements = {
   video: makeElement('video'),
   'player-wrap': makeElement('player-wrap'),
   'jump-live': makeElement('jump-live'),
+  cast: makeElement('cast'),
+  'cast-panel': makeElement('cast-panel'),
   title: makeElement('title'),
   back: makeElement('back'),
   games: makeElement('games'),

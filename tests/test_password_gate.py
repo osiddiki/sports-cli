@@ -51,6 +51,10 @@ class PasswordGateTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         webauth.set_password(self.directory.name, PASSWORD)
+        # The home-network listener for TV links binds the LAN address; here that is loopback.
+        patcher = mock.patch.object(web, 'lan_address', return_value='127.0.0.1')
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.server, self.web, _links = web.start({'web_token': 'tok'}, host='127.0.0.1', port=0)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(lambda: (self.server.shutdown(), self.server.server_close(), self.web.close()))
@@ -176,6 +180,33 @@ class PasswordGateTests(unittest.TestCase):
                 self.assertNotEqual(self.get('/tok/media/show%20e01.mp4')[0], 200, 'the session path still needs a session')
                 self.web.tv_links[link]['used'] -= web.TV_LINK_IDLE + 1
                 self.assertEqual(self.get(tv)[0], 404, 'an idle link expires')
+
+    def test_the_home_network_port_serves_tv_links_and_nothing_else(self):
+        # A screen in the house fetches its TV link here; no page, API, session or form is reachable.
+        origin = self.web.tv_lan_origin
+        self.assertTrue(origin and origin.startswith('http://127.0.0.1:'))
+        lan_port = int(origin.rsplit(':', 1)[1])
+        def lan(method, path):
+            connection = http.client.HTTPConnection('127.0.0.1', lan_port, timeout=10)
+            connection.request(method, path, body=b'' if method == 'POST' else None,
+                               headers={'X-Forwarded-Proto': 'https'})
+            response = connection.getresponse()
+            body = response.read()
+            connection.close()
+            return response.status, body
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            (root / 'show e01.mp4').write_bytes(b'episode one')
+            with mock.patch.object(web.shows, 'root', return_value=root):
+                url = self.web.screen_url('/tok/media/show%20e01.mp4')
+                self.assertTrue(url.startswith(origin + '/tok/tv/'), url)
+                self.assertEqual(lan('GET', url[len(origin):]), (200, b'episode one'))
+                self.assertEqual(lan('HEAD', url[len(origin):])[0], 200)
+                for method, path in [('GET', '/'), ('GET', '/login'), ('POST', '/login'), ('GET', '/tok/'),
+                                     ('GET', '/tok/api/channels'), ('GET', '/tok/media/show%20e01.mp4'),
+                                     ('GET', '/tok/p/x.m3u8'), ('POST', url[len(origin):]),
+                                     ('GET', '/tok/tv/forged/media/show%20e01.mp4')]:
+                    self.assertEqual(lan(method, path)[0], 404, f'{method} {path}')
 
     def test_a_refused_post_does_not_run_its_body_as_the_next_request(self):
         smuggled = (

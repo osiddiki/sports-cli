@@ -16,6 +16,7 @@ import hashlib
 import http.server
 import itertools
 import json
+import os
 import re
 import secrets
 import shutil
@@ -29,9 +30,10 @@ from collections import OrderedDict
 from http import HTTPStatus
 from typing import NamedTuple
 
-from . import app, providers, relay, remote, replays, shows, smart_search, tv, webauth
+from . import app, appletv, providers, relay, remote, replays, shows, smart_search, tv, webauth
 
 PORT = 8765
+TV_PORT_OFFSET = 1  # the home-network port that serves only TV links, next to the page's port
 MIN_VISIBLE = app.MIN_VISIBLE_SOURCES
 CHANNEL_TTL = 600
 PROXY_LIMIT = 8000
@@ -73,6 +75,10 @@ _API = (
     Api('api/app/view', SESSION, lambda web, query: web.screen().view()),
     Api('api/app/key', SESSION, lambda web, query: web.screen().key(query['k'], query.get('text'))),
     Api('api/app/exit', SESSION, lambda web, query: web.screen().exited(int(query.get('code', 0)))),
+    Api('api/screens', SESSION, lambda web, query: {'screens': web.screen_list()}),
+    Api('api/screen/pair', SESSION, lambda web, query: web.screen_pair(query)),
+    Api('api/screen/play', SESSION, lambda web, query: web.screen_play(query)),
+    Api('api/screen/stop', SESSION, lambda web, query: web.screen_stop(query)),
 )
 _API_HANDLERS = {api.name: api.handler for api in _API}
 
@@ -142,6 +148,55 @@ class Listing:
 class Web:
     tv_origin = None    # this computer on the home network, which a TV can reach when a stream is AirPlayed
     tv_links_on = False  # password mode: hand the TV a random link to the stream instead
+    tv_lan_origin = None  # password mode: the home-network listener that serves only those links
+    screens = None       # appletv.Screens once a screen is asked for
+    tv_server = None     # the home-network listener behind tv_lan_origin
+
+    # Screens on the home network (Apple TV and other AirPlay receivers) -------------------------------
+    def _screens(self):
+        if not appletv.available():
+            raise RuntimeError('Playing on a TV from here needs the pyatv package: run pip install pyatv.')
+        with self.lock:
+            if self.screens is None: self.screens = appletv.Screens()
+            return self.screens
+
+    def screen_list(self):
+        if not appletv.available(): return []
+        return self._screens().list()
+
+    def screen_pair(self, query):
+        screens = self._screens()
+        if query.get('code'):
+            screens.pair_finish(query['screen'], query['code'])
+            return {'paired': True}
+        screens.pair_start(query['screen'])
+        return {'code_shown': True}
+
+    def screen_url(self, url, subtitles=''):
+        """The address a screen on the home network plays for one of this page's streams."""
+        url = str(url or '')
+        if not (url.startswith(f'/{self.token}/p/') or url.startswith(f'/{self.token}/media/')):
+            raise ValueError('play something on this page first')
+        if url.startswith(f'/{self.token}/p/'):
+            with self.lock:
+                if url[len(f'/{self.token}/p/'):].split('.')[0] not in self.proxied:
+                    raise KeyError('stream expired; choose the source again')
+        if self.tv_origin: return self.tv_origin + url
+        if not (self.tv_links_on and self.tv_lan_origin):
+            raise RuntimeError('This computer is not reachable from the home network.')
+        tv = self.with_tv_url({'url': url, 'subtitles': subtitles}).get('tv_url', '')
+        return self.tv_lan_origin + tv
+
+    def screen_play(self, query):
+        target = self.screen_url(query.get('url'), query.get('subtitles', ''))
+        try: at = max(0.0, float(query.get('at') or 0))
+        except ValueError: at = 0.0
+        self._screens().play(query['screen'], target, title=query.get('title', ''), position=at)
+        return {'playing': True}
+
+    def screen_stop(self, query):
+        if self.screens: self.screens.stop(query['screen'])
+        return {'stopped': True}
 
     def with_tv_url(self, data):
         """Add an address an AirPlay receiver can play. It fetches the stream itself: without a password it
@@ -548,6 +603,8 @@ class Web:
         self.checks.shutdown(wait=False, cancel_futures=True)
         self.player.close()
         if self.remote: self.remote.close()
+        if self.screens: self.screens.close()
+        if self.tv_server: self.tv_server.shutdown(); self.tv_server.server_close()
 
 
 def serve(config, host='0.0.0.0', port=PORT):
@@ -922,6 +979,31 @@ def start(config, host='0.0.0.0', port=PORT):
     if lan and not auth.enabled and host in ('0.0.0.0', '', '::', lan):
         web.tv_origin = f'http://{lan}:{port}'
     web.tv_links_on = auth.enabled
+    if auth.enabled and lan and os.environ.get('SPORTS_WEB_TV_PORT', '') != '0':
+        tv_port = int(os.environ.get('SPORTS_WEB_TV_PORT') or (port + TV_PORT_OFFSET if port else 0))
+
+        class TvHandler(Handler):
+            """The home-network port: a screen in the house fetches its TV link here instead of through
+            the tunnel. It serves GET and HEAD of `stream` routes (random TV links) and nothing else, so no
+            page, API, session or password form is reachable from the network."""
+            def dispatch(self):
+                self.extra = []
+                self.head_only = self.command == 'HEAD'
+                try: path = urllib.parse.urlsplit(self.path).path
+                except ValueError: path = ''
+                if self.command not in ('GET', 'HEAD') or route_access('GET', path, token) != STREAM:
+                    self.close_connection = True
+                    return self.reply(404, b'Not found', 'text/plain')
+                self.serve_app(urllib.parse.urlsplit(self.path), f'/{token}/')
+
+        try:
+            tv_server = relay._Server((lan, tv_port), TvHandler)
+            tv_server.daemon_threads = True
+            threading.Thread(target=tv_server.serve_forever, name='tv-links', daemon=True).start()
+            web.tv_lan_origin = f'http://{lan}:{tv_server.server_address[1]}'
+            web.tv_server = tv_server
+        except OSError:
+            pass  # sandboxed or taken: screens on the network cannot be sent streams, the rest still works
     return server, web, [f'http://{address}:{port}/{token}/' for address in addresses()]
 
 
@@ -1086,6 +1168,10 @@ main{display:block;max-width:680px;margin:0 auto;padding:12px 16px 96px;padding:
 .skchip{width:64px;height:36px;border-radius:999px;flex:none;display:inline-block}
 #player-wrap{display:none;margin:0 0 12px;animation:rise .24s var(--ease-out)}
 video{display:block;width:100%;aspect-ratio:16/9;background:#000;border-radius:16px;border:1px solid var(--line);object-fit:contain}
+#cast{display:none;align-items:center;gap:6px;height:36px;margin:10px 0 0 8px;padding:0 13px;border-radius:999px;border:1px solid var(--line);background:var(--surface);color:var(--text);font-size:13px;font-weight:600}
+#cast-panel{display:none;margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:12px;background:var(--surface)}
+#cast-panel button{display:block;width:100%;margin:6px 0;padding:10px;border-radius:10px;border:1px solid var(--line);background:transparent;color:var(--text);font-size:15px;text-align:left}
+#cast-panel input{width:6em;font-size:22px;letter-spacing:.2em;padding:6px;margin:6px 0}
 #jump-live{display:none;align-items:center;gap:6px;height:36px;margin-top:10px;padding:0 13px;border-radius:999px;border:1px solid var(--line);background:var(--surface);color:var(--text);font-size:13px;font-weight:600;transition:transform 140ms var(--ease-out),background-color 140ms var(--ease-out)}
 #jump-live .ico{width:16px;height:16px;color:var(--accent)}
 #jump-live:active{transform:scale(.96);background:var(--surface2)}
@@ -1142,7 +1228,7 @@ header,.tabs{background:var(--bg);backdrop-filter:none;-webkit-backdrop-filter:n
 <!--LOGOUT-->
 </div></header>
 <main>
-<div id="player-wrap"><video id="video" controls playsinline autoplay x-webkit-airplay="allow"></video><button type="button" id="jump-live" data-act="live"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6"/></svg>Jump to live</button></div>
+<div id="player-wrap"><video id="video" controls playsinline autoplay x-webkit-airplay="allow"></video><button type="button" id="jump-live" data-act="live"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6"/></svg>Jump to live</button><button type="button" id="cast" data-act="cast"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 17H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-1"/><path d="m8 21 4-5 4 5z"/></svg>Play on TV</button><div id="cast-panel"></div></div>
 <div id="status" role="status" aria-live="polite">Starting Sports CLI. If this stays here, try <a style="text-decoration:underline" href="?tv=1">TV compatibility mode</a>. Browser: <!--BROWSER-->.</div>
 <div id="view"></div>
 </main>
@@ -1153,7 +1239,7 @@ header,.tabs{background:var(--bg);backdrop-filter:none;-webkit-backdrop-filter:n
 <a class="tab" id="tab-search" href="#/search"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span>Search</span></a>
 </div></nav>
 <script>
-const view = document.getElementById('view'), statusLine = document.getElementById('status'), video = document.getElementById('video'), playerWrap = document.getElementById('player-wrap'), jumpLiveBtn = document.getElementById('jump-live');
+const view = document.getElementById('view'), statusLine = document.getElementById('status'), video = document.getElementById('video'), playerWrap = document.getElementById('player-wrap'), jumpLiveBtn = document.getElementById('jump-live'), castBtn = document.getElementById('cast'), castPanel = document.getElementById('cast-panel');
 let hls = null, timer = null, channels = null, channelMap = null, leagues = null, replayLeagues = null, showFailed = false, sideFilter = 'all', route = 0, tvQuery = '';
 function readPreference(key) {
   try { return window.localStorage.getItem(key); } catch (e) { return null; }
@@ -1255,7 +1341,47 @@ function cancelRetry(session) {
   session.stallTimer = null;
   session.probing = false;
 }
+// Play on a TV in the house (Apple TV or another AirPlay screen): this computer tells the screen to fetch
+// the stream from it over the home network, so the phone and the internet are left out.
+function castClose() { castPanel.style.display = 'none'; castPanel.innerHTML = ''; }
+function castShow(body) { castPanel.innerHTML = body + '<button type="button" data-act="cast-close">Close</button>'; castPanel.style.display = 'block'; }
+async function castAction(act, el) {
+  const session = playback;
+  try {
+    if (act === 'cast-close') { castClose(); return; }
+    if (!session || !session.url) { say('Play something first, then send it to a TV.'); return; }
+    if (act === 'cast') {
+      castShow('<p>Looking for TVs on the home network…</p>');
+      const list = (await api('api/screens')).screens || [];
+      if (!list.length) { castShow('<p>No TV that takes AirPlay was found on the home network.</p>'); return; }
+      castShow(list.map(s => '<button type="button" data-act="cast-to" data-id="' + esc(s.id) + '" data-name="' + esc(s.name)
+        + '" data-ready="' + (s.paired || !s.needs_pairing ? '1' : '0') + '">' + esc(s.name)
+        + (s.state === 'playing' ? ' · playing' : '') + (s.paired || !s.needs_pairing ? '' : ' · pair first') + '</button>'
+        + (s.state === 'playing' || s.state === 'starting' ? '<button type="button" data-act="cast-stop" data-id="' + esc(s.id) + '">Stop ' + esc(s.name) + '</button>' : '')).join(''));
+      return;
+    }
+    const id = el.getAttribute('data-id'), name = el.getAttribute('data-name') || 'the TV';
+    if (act === 'cast-stop') { await api('api/screen/stop?screen=' + encodeURIComponent(id)); castClose(); say('Stopped ' + name + '.'); return; }
+    if (act === 'cast-to' && el.getAttribute('data-ready') !== '1') {
+      await api('api/screen/pair?screen=' + encodeURIComponent(id));
+      castShow('<p>Type the four-digit code shown on ' + esc(name) + ':</p><input id="cast-code" inputmode="numeric" autocomplete="one-time-code" maxlength="4">'
+        + '<button type="button" data-act="cast-code" data-id="' + esc(id) + '" data-name="' + esc(name) + '">Pair and play</button>');
+      return;
+    }
+    if (act === 'cast-code') {
+      const code = (document.getElementById('cast-code') || {}).value || '';
+      await api('api/screen/pair?screen=' + encodeURIComponent(id) + '&code=' + encodeURIComponent(code));
+    }
+    const at = !session.isLive && video.currentTime > 0 ? video.currentTime : 0;
+    castShow('<p>Starting on ' + esc(name) + '…</p>');
+    await api('api/screen/play?screen=' + encodeURIComponent(id) + '&url=' + encodeURIComponent(session.url)
+      + '&subtitles=' + encodeURIComponent(session.subtitles || '') + '&title=' + encodeURIComponent(session.title || '') + '&at=' + at);
+    session.userPaused = true; cancelRetry(session); video.pause();
+    castShow('<p>Playing on ' + esc(name) + '.</p><button type="button" data-act="cast-stop" data-id="' + esc(id) + '" data-name="' + esc(name) + '">Stop on ' + esc(name) + '</button>');
+  } catch (e) { castShow('<p>' + esc(e.message || String(e)) + '</p>'); }
+}
 function stop() {
+  castClose(); castBtn.style.display = 'none';
   cancelRetry(playback);
   playback = null;
   activeSourceIdx = null;
@@ -1689,6 +1815,9 @@ async function play(query, i, button, isLive = true, revision) {
       else { say('This browser cannot play HLS video.'); return; }
     }
     jumpLiveBtn.style.display = isLive && !progressive ? 'inline-flex' : 'none';
+    castBtn.style.display = 'inline-flex';
+    session.subtitles = data.subtitles || '';
+    session.title = ((button.querySelector('.t') || {}).textContent || '').trim();
     playerWrap.style.display = 'block';
     requestPlayback(session);
     scrollTo(0, 0);
@@ -1768,6 +1897,7 @@ document.addEventListener('click', ev => {
   if (act === 'play') { play(el.getAttribute('data-q'), +el.getAttribute('data-i'), el, el.getAttribute('data-live') !== '0', el.getAttribute('data-rev') || undefined); return; }
   if (act === 'back') { if (route > 1) history.back(); else location.hash = '#/'; return; }
   if (act === 'live') { jumpLive(); return; }
+  if (act.indexOf('cast') === 0) { castAction(act, el); return; }
   if (act === 'retry') { go(); return; }
   if (viewActions[act]) viewActions[act](el, ev);
 });
