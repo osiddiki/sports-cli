@@ -154,6 +154,26 @@ class PasswordGateTests(unittest.TestCase):
             self.web.tv_links[link]['used'] -= web.TV_LINK_IDLE + 1
             self.assertEqual(self.get(tv)[0], 404, 'an idle link expires')
 
+    def test_a_tv_link_reaches_its_own_episode_file_and_subtitles_and_nothing_else(self):
+        # A show kept on disk is played straight from the media folder; AirPlay needs it without a session.
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            (root / 'show e01.mp4').write_bytes(b'episode one')
+            (root / 'show e01.en.vtt').write_bytes(b'WEBVTT')
+            (root / 'show e02.mp4').write_bytes(b'episode two')
+            with mock.patch.object(web.shows, 'root', return_value=root):
+                tv = self.web.with_tv_url({'url': '/tok/media/show%20e01.mp4',
+                                           'subtitles': '/tok/media/show%20e01.en.vtt'})['tv_url']
+                link = tv.split('/')[3]
+                self.assertEqual(tv, f'/tok/tv/{link}/media/show%20e01.mp4')
+                self.assertEqual(self.get(tv), (200, b'episode one'))
+                self.assertEqual(self.get(f'/tok/tv/{link}/media/show%20e01.en.vtt'), (200, b'WEBVTT'))
+                self.assertEqual(self.get(f'/tok/tv/{link}/media/show%20e02.mp4')[0], 404, 'another episode')
+                self.assertEqual(self.get('/tok/tv/forged/media/show%20e01.mp4')[0], 404, 'a made-up link')
+                self.assertNotEqual(self.get('/tok/media/show%20e01.mp4')[0], 200, 'the session path still needs a session')
+                self.web.tv_links[link]['used'] -= web.TV_LINK_IDLE + 1
+                self.assertEqual(self.get(tv)[0], 404, 'an idle link expires')
+
     def test_a_refused_post_does_not_run_its_body_as_the_next_request(self):
         smuggled = (
             f'GET /tok/ HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n'

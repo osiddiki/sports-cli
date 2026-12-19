@@ -622,6 +622,17 @@ vm.runInContext(pageScript, sandbox);
   elements.video.webkitCurrentPlaybackTargetIsWireless = false;
   elements.video.emit('webkitcurrentplaybacktargetiswirelesschanged');
   assert.strictEqual(elements.video.src, '/secret/p/tv.m3u8', 'back on the phone, the phone address returns');
+
+  // 6. An episode file: a slow download is never reloaded, and any reload goes back to where it was.
+  sandbox.fetch = async () => ({ok: true, json: async () => ({url: '/secret/media/show.mp4', tv_url: '/secret/tv/l/media/show.mp4'})});
+  await sandbox.play('channel=show', 0, btn, false);
+  elements.video.emit('playing');
+  for (const id of [...timers.keys()]) timers.delete(id);
+  elements.video.paused = false; elements.video.currentTime = 600; elements.video.emit('timeupdate');
+  elements.video.emit('waiting');
+  assert.strictEqual(timers.size, 0, 'a slow episode download must not schedule a reload');
+  elements.video.currentTime = 0; elements.video.emit('loadedmetadata');
+  assert.strictEqual(elements.video.currentTime, 600, 'a reloaded episode resumes where it was, not at the start');
   sandbox.stop();
   console.log('OK');
 })().catch(err => { console.error(err); process.exit(1); });

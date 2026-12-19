@@ -152,29 +152,47 @@ class Web:
             data['tv_url'] = self.tv_origin + url
         elif self.tv_links_on and url.startswith(f'/{self.token}/p/'):
             name = url[len(f'/{self.token}/p/'):]
-            data['tv_url'] = f'/{self.token}/tv/{self.issue_tv_link(name.split(".")[0])}/{name}'
+            data['tv_url'] = f'/{self.token}/tv/{self.issue_tv_link(key=name.split(".")[0])}/{name}'
+        elif self.tv_links_on and url.startswith(f'/{self.token}/media/'):
+            # An episode on disk: the link covers that file and its subtitles, nothing else in the folder.
+            files = [urllib.parse.unquote(u[len(f'/{self.token}/media/'):]) for u in (url, data.get('subtitles') or '')
+                     if u.startswith(f'/{self.token}/media/')]
+            data['tv_url'] = f'/{self.token}/tv/{self.issue_tv_link(media=files)}/media/{url[len(f"/{self.token}/media/"):]}'
         return data
 
-    def issue_tv_link(self, key):
+    def issue_tv_link(self, key=None, media=()):
         link = secrets.token_urlsafe(32)
         now = time.monotonic()
         with self.lock:
-            self.tv_links[link] = {'keys': OrderedDict([(key, None)]), 'made': now, 'used': now}
+            self.tv_links[link] = {'keys': OrderedDict([(key, None)] if key else []), 'media': frozenset(media),
+                                   'made': now, 'used': now}
             while len(self.tv_links) > TV_LINK_LIMIT: self.tv_links.popitem(last=False)
         return link
+
+    def _tv_link(self, link, covers):
+        """The live link entry when it covers what was asked for; LookupError otherwise."""
+        now = time.monotonic()
+        with self.lock:
+            entry = self.tv_links.get(link)
+            if (entry is None or not covers(entry) or now - entry['made'] > TV_LINK_LIFETIME
+                    or now - entry['used'] > TV_LINK_IDLE):
+                raise LookupError('no such stream')
+            entry['used'] = now
+            return entry
+
+    def tv_media(self, rest):
+        """The episode file (or its subtitles) a TV link covers, as a media-folder path; LookupError otherwise."""
+        link, _, name = rest.partition('/')
+        if not name.startswith('media/'): raise LookupError('no such stream')
+        rel = urllib.parse.unquote(name[len('media/'):])
+        self._tv_link(link, lambda entry: rel in entry['media'])
+        return rel
 
     def tv_stream(self, rest):
         """Serve one playlist or segment through a TV link; LookupError when the link does not cover it."""
         link, _, name = rest.partition('/')
         key = name.split('.')[0]
-        now = time.monotonic()
-        with self.lock:
-            entry = self.tv_links.get(link)
-            if (entry is None or key not in entry['keys'] or now - entry['made'] > TV_LINK_LIFETIME
-                    or now - entry['used'] > TV_LINK_IDLE):
-                raise LookupError('no such stream')
-            entry['used'] = now
-            keys = entry['keys']
+        keys = self._tv_link(link, lambda entry: key in entry['keys'])['keys']
         def reached(child):
             with self.lock:
                 keys[child] = None; keys.move_to_end(child)
@@ -871,6 +889,10 @@ def start(config, host='0.0.0.0', port=PORT):
                 if path.startswith('p/'):
                     body, kind = web.proxy(path[2:].split('.')[0])
                     return self.reply(200, body, kind)
+                if path.startswith('tv/') and path[3:].partition('/')[2].startswith('media/'):
+                    try: rel = web.tv_media(path[3:])
+                    except LookupError: return self.reply(404, b'Not found', 'text/plain')
+                    return self.serve_media(rel)
                 if path.startswith('tv/'):
                     try: body, kind = web.tv_stream(path[3:])
                     except LookupError: return self.reply(404, b'Not found', 'text/plain')
@@ -1263,8 +1285,9 @@ function watchPlayback(session) {
   if (playback !== session || !session || !session.url || session.userPaused || session.retryTimer ||
       session.resolving || document.hidden || video.ended) return;
   clearTimeout(session.stallTimer);
-  // The TV plays the stream, not this page: reloading here would end AirPlay.
-  if (wireless()) { session.stallTimer = null; return; }
+  // The TV plays the stream, not this page: reloading here would end AirPlay. An episode file keeps
+  // downloading by itself when the connection is slow; reloading it only throws away what arrived.
+  if (wireless() || session.progressive) { session.stallTimer = null; return; }
   session.stallTimer = setTimeout(() => {
     session.stallTimer = null;
     if (!document.hidden) retryPlayback(session, true, true);
@@ -1640,6 +1663,7 @@ async function play(query, i, button, isLive = true, revision) {
     session.tvUrl = data.tv_url;
     session.note = data.note;
     const progressive = /\.(mp4|m4v|webm|mkv)([?#]|$)/i.test(data.url);
+    session.progressive = progressive;
     if (data.subtitles) {
       let track = video.querySelector ? video.querySelector('track') : null;
       if (!track && video.appendChild) {
@@ -1696,10 +1720,12 @@ for (const event of ['waiting', 'stalled']) {
   });
 }
 video.addEventListener('loadedmetadata', () => {
-  if (playback && playback.resumeAt > 0) {
-    video.currentTime = playback.resumeAt;
-    delete playback.resumeAt;
-  }
+  if (!playback) return;
+  // Whenever an episode or replay loads again (a dropped connection, play pressed after a stall, a switch
+  // to AirPlay), go back to where it was, never to the start.
+  const at = playback.resumeAt > 0 ? playback.resumeAt : (!playback.isLive && playback.position > 1 ? playback.position : 0);
+  delete playback.resumeAt;
+  if (at > 0 && Math.abs(video.currentTime - at) > 1) video.currentTime = at;
 });
 video.addEventListener('timeupdate', () => {
   if (!playback || !playback.url || video.paused || video.currentTime === playback.position) return;
