@@ -84,6 +84,7 @@ class PasswordGateTests(unittest.TestCase):
 
     def declared_access(self, rows, probe, path):
         access = None
+        probe = 'GET' if probe == 'HEAD' else probe  # HEAD is a GET without the body, under the same rule
         for method, route_path, route_access, kind in rows:
             if probe != method:
                 continue
@@ -122,13 +123,13 @@ class PasswordGateTests(unittest.TestCase):
             self.assertEqual(self.fetch('GET', '/favicon.ico', 'https'), 204)
             self.assertEqual(self.fetch('GET', '/login', 'https'), 200)
 
-    def get(self, path):
+    def get(self, path, method='GET', with_headers=False):
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
-        connection.request('GET', path, headers={'X-Forwarded-Proto': 'https'})
+        connection.request(method, path, headers={'X-Forwarded-Proto': 'https'})
         response = connection.getresponse()
         body = response.read()
         connection.close()
-        return response.status, body
+        return (response.status, body, response) if with_headers else (response.status, body)
 
     def test_a_tv_link_reaches_its_own_stream_without_a_session_and_nothing_else(self):
         # An AirPlay receiver fetches the stream itself and has no session cookie.
@@ -167,6 +168,8 @@ class PasswordGateTests(unittest.TestCase):
                 link = tv.split('/')[3]
                 self.assertEqual(tv, f'/tok/tv/{link}/media/show%20e01.mp4')
                 self.assertEqual(self.get(tv), (200, b'episode one'))
+                status, body, response = self.get(tv, 'HEAD', with_headers=True)
+                self.assertEqual((status, body, response.getheader('Content-Length')), (200, b'', '11'), 'HEAD gives headers only')
                 self.assertEqual(self.get(f'/tok/tv/{link}/media/show%20e01.en.vtt'), (200, b'WEBVTT'))
                 self.assertEqual(self.get(f'/tok/tv/{link}/media/show%20e02.mp4')[0], 404, 'another episode')
                 self.assertEqual(self.get('/tok/tv/forged/media/show%20e01.mp4')[0], 404, 'a made-up link')

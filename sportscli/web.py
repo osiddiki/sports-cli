@@ -717,7 +717,9 @@ def start(config, host='0.0.0.0', port=PORT):
 
         def dispatch(self):
             self.extra = []
-            method = self.command
+            # HEAD is a GET without the body: Apple TV's player can ask it before fetching a stream.
+            self.head_only = self.command == 'HEAD'
+            method = 'GET' if self.head_only else self.command
             try:
                 parts = urllib.parse.urlsplit(self.path)
                 path, bad_target = parts.path, False
@@ -803,6 +805,7 @@ def start(config, host='0.0.0.0', port=PORT):
             if partial: self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
             for cookie in self.extra: self.send_header('Set-Cookie', cookie)
             self.end_headers()
+            if self.head_only: return
             remaining = end - start + 1 if size else 0
             with open(target, 'rb') as source:
                 # The kernel copies the file straight to the socket, so a phone
@@ -841,7 +844,8 @@ def start(config, host='0.0.0.0', port=PORT):
                 name, _, value = header.partition(': ') if header.startswith('Retry-After') else ('Set-Cookie', '', header)
                 self.send_header(name, value)
             if self.close_connection: self.send_header('Connection', 'close')
-            self.end_headers(); self.wfile.write(body)
+            self.end_headers()
+            if not getattr(self, 'head_only', False): self.wfile.write(body)
 
         def serve(self, method, parts):
             path, prefix = parts.path, f'/{token}/'
@@ -1278,7 +1282,10 @@ function wireless() {
   return !!video.webkitCurrentPlaybackTargetIsWireless || video.remote?.state === 'connected';
 }
 function streamUrl(session) {
-  // A TV playing over AirPlay fetches the stream itself; give it the home-network address.
+  // A TV playing over AirPlay fetches the stream itself. A link on this same site (password mode) works
+  // for the phone too, so use it from the start and nothing changes when AirPlay begins; a home-network
+  // address only reaches the TV, so switch to it then.
+  if (session.tvUrl && session.tvUrl.charAt(0) === '/') return session.tvUrl;
   return wireless() && session.tvUrl ? session.tvUrl : session.url;
 }
 function watchPlayback(session) {
@@ -1346,7 +1353,7 @@ function retryPlayback(session, restart, renew = false) {
       hls.startLoad();
       return;
     }
-    if (session.isLive && (renew || session.retries > 1)) {
+    if ((session.isLive || session.tvUrl) && (renew || session.retries > 1)) {
       session.resolving = true;
       const alternate = session.retries % 2 === 0 ? '&recover=1' : '';
       let data;

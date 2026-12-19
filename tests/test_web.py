@@ -623,6 +623,15 @@ vm.runInContext(pageScript, sandbox);
   elements.video.emit('webkitcurrentplaybacktargetiswirelesschanged');
   assert.strictEqual(elements.video.src, '/secret/p/tv.m3u8', 'back on the phone, the phone address returns');
 
+  // A link on the same site (password mode) is played from the start, so AirPlay changes nothing.
+  sandbox.fetch = async () => ({ok: true, json: async () => ({url: '/secret/p/s.m3u8', tv_url: '/secret/tv/k/s.m3u8'})});
+  await sandbox.play('league=nba&game=1', 0, btn);
+  assert.strictEqual(elements.video.src, '/secret/tv/k/s.m3u8', 'a same-site TV link plays from the start');
+  elements.video.webkitCurrentPlaybackTargetIsWireless = true;
+  elements.video.emit('webkitcurrentplaybacktargetiswirelesschanged');
+  assert.strictEqual(elements.video.src, '/secret/tv/k/s.m3u8', 'AirPlay does not swap a same-site link');
+  elements.video.webkitCurrentPlaybackTargetIsWireless = false;
+
   // 6. An episode file: a slow download is never reloaded, and any reload goes back to where it was.
   sandbox.fetch = async () => ({ok: true, json: async () => ({url: '/secret/media/show.mp4', tv_url: '/secret/tv/l/media/show.mp4'})});
   await sandbox.play('channel=show', 0, btn, false);
@@ -633,6 +642,7 @@ vm.runInContext(pageScript, sandbox);
   assert.strictEqual(timers.size, 0, 'a slow episode download must not schedule a reload');
   elements.video.currentTime = 0; elements.video.emit('loadedmetadata');
   assert.strictEqual(elements.video.currentTime, 600, 'a reloaded episode resumes where it was, not at the start');
+  assert.strictEqual(elements.video.src, '/secret/tv/l/media/show.mp4', 'an episode plays through its TV link');
   sandbox.stop();
   console.log('OK');
 })().catch(err => { console.error(err); process.exit(1); });
