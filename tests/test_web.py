@@ -403,6 +403,15 @@ class PhoneHTTPTests(unittest.TestCase):
                 state.close()
 
 
+class TvAddressTests(unittest.TestCase):
+    def test_play_adds_the_home_network_address_for_airplay(self):
+        page = web.Web.__new__(web.Web)
+        page.tv_origin = 'http://192.168.1.5:8765'
+        self.assertEqual(page.with_tv_url({'url': '/t/p/a.m3u8'})['tv_url'], 'http://192.168.1.5:8765/t/p/a.m3u8')
+        page.tv_origin = None  # password mode, or listening only on this computer
+        self.assertNotIn('tv_url', page.with_tv_url({'url': '/t/p/a.m3u8'}))
+
+
 class PhonePlayerScriptTests(unittest.TestCase):
     def test_retry_runs_when_paused_by_failure_but_stops_on_user_pause(self):
         node = shutil.which('node')
@@ -597,6 +606,23 @@ vm.runInContext(pageScript, sandbox);
   elements.video.emit('playing');
   elements.video.pause();
   assert.strictEqual(timers.size, 0, 'native user pause must cancel recovery');
+  sandbox.stop();
+
+  // 5. AirPlay: the TV fetches the stream itself, so it gets the home-network address, and the page
+  // never reloads the stream for a stall it cannot see.
+  sandbox.fetch = async () => ({ok: true, json: async () => ({url: '/secret/p/tv.m3u8', tv_url: 'http://192.168.1.5:8765/secret/p/tv.m3u8'})});
+  await sandbox.play('league=nba&game=1', 0, btn);
+  assert.strictEqual(elements.video.src, '/secret/p/tv.m3u8', 'the phone plays the address it opened the page by');
+  elements.video.emit('playing');
+  elements.video.webkitCurrentPlaybackTargetIsWireless = true;
+  elements.video.emit('webkitcurrentplaybacktargetiswirelesschanged');
+  assert.strictEqual(elements.video.src, 'http://192.168.1.5:8765/secret/p/tv.m3u8', 'AirPlay must hand the TV a reachable address');
+  elements.video.emit('waiting');
+  assert.strictEqual(timers.size, 0, 'no stall recovery while a TV plays the stream');
+  elements.video.webkitCurrentPlaybackTargetIsWireless = false;
+  elements.video.emit('webkitcurrentplaybacktargetiswirelesschanged');
+  assert.strictEqual(elements.video.src, '/secret/p/tv.m3u8', 'back on the phone, the phone address returns');
+  sandbox.stop();
   console.log('OK');
 })().catch(err => { console.error(err); process.exit(1); });
 '''

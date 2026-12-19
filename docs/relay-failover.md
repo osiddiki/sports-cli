@@ -79,6 +79,44 @@ Playback never froze in any case. When the sources share a clock the switch is i
 another encoder the relay keeps the live-edge distance, so the viewer sees 1 to 5 s repeat or a
 short skip, and mpv logs a timestamp jump at the seam.
 
+## Lining up other encoders by sound (2026-12-18)
+
+Free restreams of one broadcast run 1 to 30 s apart and share no segment names or clock, so the
+live-edge fallback above replayed or skipped that much at every switch. Their audio is the same
+commentary and crowd, though. `sportscli/audiosync.py` decodes recent audio of each source (ffmpeg,
+else mpv), turns it into a curve of loudness changes at 100 frames a second, and cross-correlates
+the curves. Matches are judged at 20 Hz, where frame jitter between two encodes averages out, and
+placed at 10 ms. A match is kept only with a score of at least 0.5 that beats every delay more than a
+second away by 0.12. The delay becomes a mapping between the two sources' timestamp clocks
+(`Merged.sync`), which `align` uses like a shared clock. `_cut_at` then resumes in the segment holding
+that moment, at the keyframe nearest it, so the error is at most half a keyframe interval.
+
+`Merged._sync_loop` keeps the offsets current in the background (every 180 s once known). It keeps
+its own audio-only copy of each source's last 90 s, apart from playback, so a switch does not reset
+it. Program dates are no longer taken as proof of one timeline: two Bloomberg TV providers stamped
+dates within 30 s of each other while showing moments 16 s apart, so only shared segment names skip
+matching. A source left for stalling or a failed segment is, like a slow one, not gone back to for
+speed. A flaky CNN source and a slow one had traded places every few seconds.
+
+`verification/relay/live_sync.py` measures a real switch. It merges two providers of a channel or
+game with the app's relay, cuts the primary off, records both sources directly with ffmpeg, and places
+the output on each side of the switch in those recordings by sound.
+
+| Live source pair | Providers apart | Before | After |
+|---|---|---|---|
+| CBS News 24/7, doms9 and Free-TV (2 s keyframes) | 9 s | about 9 s | replayed 0.9 s |
+| Bloomberg TV, iptv-org and Free-TV (dates agree, sound 16 s apart) | 16 s | skipped 16.6 s | replayed 0.6 s |
+
+The drill's cross-encoder rows now show 0.1 s repeated and 0.9 s skipped, or 1.3 s repeated and
+0.1 s skipped, where they showed up to 5.3 s. The drill's backup has one keyframe every 2 s, so its
+switches land up to about a second either side. The drill now identifies segments by their AAC
+frames, which survive the relay's timestamp rewrite and cuts. The earlier hash of whole segments
+read every cross-encoder segment as unknown.
+
+Limits: a source with no audio, or a stretch of silence or music bed shared by everything, gives no
+match. The switch then falls back to the live-edge distance as before. Sources showing different
+broadcasts (home and away) never match, which is correct.
+
 A live NBA game (probed read-only on 2026-11-04, 6 working sources, 15 pairs) shows which case is
 common. Only two pairs could be spliced exactly: two NTV servers on the same clock with different
 segment names, and StreamFree with NBA Monster, which share every segment name 4 s apart. The other

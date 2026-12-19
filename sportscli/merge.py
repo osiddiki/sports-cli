@@ -169,6 +169,18 @@ def first_pts(data):
     return audio
 
 
+def first_audio_pts(data):
+    """First audio presentation timestamp (90 kHz) in a transport stream, or None."""
+    for pos in range(0, min(len(data), 188 * 4000) - 187, 188):
+        if data[pos] != 0x47 or not data[pos + 1] & 0x40: continue
+        start = pos + 4
+        if data[pos + 3] & 0x20: start += 1 + data[pos + 4]
+        pes = data[start:pos + 188]
+        if len(pes) < 14 or pes[:3] != b'\x00\x00\x01' or not pes[7] & 0x80: continue
+        if 0xC0 <= pes[3] <= 0xDF: return _decode_pes_ts(pes, 9)  # not 0xBD: often timed ID3 metadata
+    return None
+
+
 def pts_seconds(later, earlier):
     """Signed difference between two 33-bit timestamps, in seconds."""
     difference = (later - earlier) % PTS_MOD
@@ -243,11 +255,15 @@ def rebase_ts(data, delta):
     return bytes(buf)
 
 
-def trim_to_keyframe(data):
-    """Trim leading non-IDR video and earlier audio from an MPEG-TS segment, keeping PAT/PMT/SDT."""
+def trim_to_keyframe(data, not_before=None):
+    """Trim leading non-IDR video and earlier audio from an MPEG-TS segment, keeping PAT/PMT/SDT.
+
+    With not_before (a 90 kHz timestamp), start at the first keyframe from a quarter second before it
+    on, and return None when the segment has no such keyframe.
+    """
     n = len(data)
     if n < 188 or data[0] != 0x47:
-        return data
+        return data if not_before is None else None
     psi_pids = {0x0000, 0x0011}
     video_pid = None
     first_video_pos = None
@@ -299,14 +315,21 @@ def trim_to_keyframe(data):
                     if found < 0 or found + 3 >= len(au_buf):
                         break
                     if (au_buf[found + 3] & 0x1f) in (5, 7):
-                        keyframe_pos = au_pos
-                        keyframe_pts = au_pts
+                        if (not_before is None or au_pts is None
+                                or pts_seconds(au_pts, not_before) >= -.25):
+                            keyframe_pos = au_pos
+                            keyframe_pts = au_pts
+                        else:
+                            # A keyframe before the cut point: skip the rest of this access unit.
+                            au_pos, au_buf = None, bytearray()
                         break
                     idx = found + 3
                 if keyframe_pos is not None:
                     break
         pos += 188
-    if keyframe_pos is None or keyframe_pos == first_video_pos:
+    if keyframe_pos is None:
+        return data if not_before is None else None
+    if keyframe_pos == first_video_pos:
         return data
     out = bytearray()
     keep_audio = False
@@ -335,6 +358,39 @@ def trim_to_keyframe(data):
     tail_end = keyframe_pos + ((n - keyframe_pos) // 188) * 188
     out.extend(data[keyframe_pos:tail_end])
     return bytes(out) if out else data
+
+
+def _pes_starts(data):
+    """(position, pid, stream id, pts or None, payload of the first packet) for each PES start in a transport stream."""
+    for pos in range(0, len(data) - 187, 188):
+        if data[pos] != 0x47 or not data[pos + 1] & 0x40: continue
+        afc = (data[pos + 3] >> 4) & 3
+        if not afc & 1: continue
+        start = pos + 4 + ((1 + data[pos + 4]) if afc & 2 else 0)
+        if start + 14 > pos + 188 or data[start:start + 3] != b'\x00\x00\x01': continue
+        pid = ((data[pos + 1] & 0x1f) << 8) | data[pos + 2]
+        pts = _decode_pes_ts(data, start + 9) if data[start + 7] & 0x80 else None
+        yield pos, pid, data[start + 3], pts, data[start + 9 + data[start + 8]:pos + 188]
+
+
+def keyframe_pts(data):
+    """Timestamps of the video keyframes (IDR or SPS) that start an access unit in a transport stream."""
+    found = []
+    for _, _, sid, pts, payload in _pes_starts(data):
+        if not 0xE0 <= sid <= 0xEF or pts is None: continue
+        index = payload.find(b'\x00\x00\x01')
+        while 0 <= index < len(payload) - 3:
+            if payload[index + 3] & 0x1f in (5, 7): found.append(pts); break
+            index = payload.find(b'\x00\x00\x01', index + 3)
+    return found
+
+
+def audio_only(data):
+    """A transport stream without its video packets: what matching sound needs, at a few percent of the size."""
+    video = {pid for _, pid, sid, _, _ in _pes_starts(data) if 0xE0 <= sid <= 0xEF}
+    if not video: return data
+    return b''.join(data[pos:pos + 188] for pos in range(0, len(data) - 187, 188)
+                    if data[pos] == 0x47 and (((data[pos + 1] & 0x1f) << 8) | data[pos + 2]) not in video)
 
 
 def realign(segments, position, measured, expected, tolerance=.5):

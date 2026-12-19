@@ -21,7 +21,7 @@ import urllib.parse
 import urllib.error
 import zlib
 
-from . import merge, providers
+from . import audiosync, merge, providers
 from .live_rewind import RewindBuffer
 
 UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'
@@ -315,6 +315,10 @@ class Merged:
     HEDGE_MIN = 1.0    # minimum wait before racing a mirror or backup on a slow segment
     HEDGE_MAX = 2.5    # maximum wait before racing a mirror on a slow segment
     CROSS_HEDGE_SCALE = 0.95  # fraction of segment duration before racing a different-encoder backup
+    SYNC_SECONDS = 90  # seconds of each source's recent audio kept for matching; providers run up to a minute apart
+    SYNC_MIN = 12      # seconds of audio each side needs before a match is tried
+    SYNC_EVERY = 180   # seconds before a matched backup's offset is checked again
+    SYNC_RETRY = 4     # seconds between match attempts while a backup is unmatched
 
     def __init__(self, relay, sid, sources, heights=None, max_sources=2):
         self.relay, self.sid = relay, sid
@@ -352,6 +356,10 @@ class Merged:
         self.returns = 0
         self.last_switch = time.monotonic()
         self.rewind = None
+        self.sync = {}        # source index -> (source 0 pts - this source's pts) % 2**33, from matching audio
+        self.sync_at = {}     # source index -> when its offset was last measured
+        self.sync_audio = {}  # source index -> recent consecutive raw segments: {'last': seq, 'datas': [(duration, bytes)]}
+        self.sync_thread = None
 
     def fetch(self, source, url, timeout, limit=MAX_SEGMENT, attempts=2, truncate=False):
         if url.startswith(self.relay.base + '/'):
@@ -606,6 +614,8 @@ class Merged:
             if self.thread and self.thread.is_alive(): return
             self.requested = time.monotonic(); self.error = None
             self.thread = threading.Thread(target=self.run, daemon=True); self.thread.start()
+            if (self.sync_thread is None or not self.sync_thread.is_alive()) and len(self.kept) > 1 and audiosync.decoder():
+                self.sync_thread = threading.Thread(target=self._sync_loop, daemon=True); self.sync_thread.start()
 
     def stop(self):
         self.stopped.set()
@@ -634,7 +644,7 @@ class Merged:
             if skip_lagged and lagging:
                 continue
             cand = self.sources[idx]
-            aligned = idx in self.exact or idx in self.aligned or (
+            aligned = idx in self.exact or idx in self.aligned or self.sync_shift(self.active, idx) is not None or (
                 active_src['playlist'] is not None and cand['playlist'] is not None
                 and self.shares_timeline(active_src, cand) is True
             )
@@ -646,7 +656,9 @@ class Merged:
 
     def switch(self, reason):
         now = time.monotonic()
-        if reason == 'falling behind': self.sources[self.active]['lagging'] = now
+        # A source left for being slow, stalling or failing a segment is not gone back to just for speed:
+        # otherwise a flaky source and a slow one trade places every few seconds.
+        self.sources[self.active]['lagging'] = now
         # A slow source still beats a stalled one, but leaving one slow source for another gains nothing.
         for candidate in self._ranked_candidates(now, skip_lagged=(reason == 'falling behind')):
             if self.active == 0: self.sources[0]['up'] = None
@@ -682,7 +694,8 @@ class Merged:
             self.switch('falling behind')
         elif (self.active != 0 and chosen['up'] is not None and self.returns < self.MAX_RETURNS
               and now - chosen['up'] >= self.RETURN_AFTER and now - self.last_switch >= self.RETURN_AFTER
-              and (self.active in self.exact or self.same_timeline(chosen, source))):
+              and (self.active in self.exact or self.same_timeline(chosen, source)
+                   or self.sync_shift(self.active, 0) is not None)):
             self.active = 0; self.switches += 1; self.returns += 1; self.last_switch = now
             chosen['pace'] = []; chosen['lagging'] = None
         return None
@@ -740,8 +753,12 @@ class Merged:
         target = expected
         if measured is None:
             return plan, {first.url: data}
+        shift = self.sync_shift(self.timeline.last_source, source_index)
         if abs(merge.pts_seconds(expected, measured)) <= self.SAME_CLOCK:
             self.exact.add(source_index)
+        elif shift is not None:
+            # Different encoders, but their audio says which moment of this source the last one stopped at.
+            return self._cut_at(source, segments, first, data, measured, (expected + shift) % merge.PTS_MOD)
         elif source_index == 0 and self.timeline.last_source in self.clock_offset:
             adjusted = (expected + self.clock_offset[self.timeline.last_source]) % (1 << 33)
             if abs(merge.pts_seconds(adjusted, measured)) > self.SAME_CLOCK:
@@ -921,6 +938,148 @@ class Merged:
                 return True
             self._commit_segment(self.active, source, segment, discontinuity, data)
         return bool(plan)
+
+    def _cut_at(self, source, segments, first, data, measured, target):
+        """Plan that resumes at timestamp target of this source: the segment holding it, cut at a keyframe."""
+        position = segments.index(first)
+        starts, offset = {}, 0.0
+        for index in range(position, len(segments)):
+            starts[index] = offset; offset += segments[index].duration
+        offset = 0.0
+        for index in range(position - 1, -1, -1):
+            offset -= segments[index].duration; starts[index] = offset
+        behind = merge.pts_seconds(target, measured)
+        holding = next((i for i in range(len(segments)) if behind < starts[i] + segments[i].duration), None)
+        if holding is None: return [], {}  # that moment is not published here yet: wait rather than replay
+        prefetched = {}
+        if behind > starts[holding]:
+            try:
+                raw = data if holding == position else _media(self.fetch(
+                    source, segments[holding].url, max(4, min(15, segments[holding].duration * 1.5))))
+            except (OSError, ValueError, urllib.error.URLError):
+                raw = None
+            # The keyframe nearest the moment, before or after it, or the next segment's start if nearer:
+            # a cut can only start on a keyframe, so this halves the worst jump.
+            end = starts[holding] + segments[holding].duration
+            options = [(abs(merge.pts_seconds(k, target)), k) for k in (merge.keyframe_pts(raw) if raw else [])]
+            if holding + 1 < len(segments): options.append((end - behind, None))
+            choice = min(options, key=lambda option: option[0])[1] if options else None
+            cut = merge.trim_to_keyframe(raw, choice) if raw is not None and choice is not None else None
+            start_pts = merge.first_pts(cut) if cut else None
+            if cut and start_pts is not None:
+                segment = segments[holding]
+                trimmed = merge.Segment(segment.seq, segment.url,
+                                        max(.1, segment.duration - max(0.0, merge.pts_seconds(start_pts, measured) - starts[holding])),
+                                        segment.pdt, segment.discontinuity)
+                prefetched[segment.url] = cut
+                return ([(trimmed, True)] + [(s, s.discontinuity) for s in segments[holding + 1:]]), prefetched
+            holding += 1
+            if holding >= len(segments): return [], {}
+        elif holding == position:
+            prefetched[first.url] = data
+        return [(s, i == 0 or s.discontinuity) for i, s in enumerate(segments[holding:])], prefetched
+
+    def sync_shift(self, a, b):
+        """Add this to a timestamp of source a to get the same moment's timestamp in source b, or None."""
+        if a is None or a == b: return None
+        known = {0: 0, **self.sync}
+        if a not in known or b not in known: return None
+        return (known[a] - known[b]) % merge.PTS_MOD
+
+    def _sync_keep(self, index, segment, data, discontinuity=False):
+        """Remember a raw segment of a source for matching audio, keeping only a consecutive recent run."""
+        if len(data) < 188 or data[0] != 0x47: return
+        ring = self.sync_audio.get(index)
+        if ring is None or discontinuity or segment.seq != ring['last'] + 1:
+            ring = self.sync_audio[index] = {'last': segment.seq, 'datas': []}
+        ring['datas'].append((segment.duration, data)); ring['last'] = segment.seq
+        while len(ring['datas']) > 1 and sum(d for d, _ in ring['datas'][1:]) >= self.SYNC_SECONDS:
+            ring['datas'].pop(0)
+
+    def _sync_seconds(self, index):
+        ring = self.sync_audio.get(index)
+        return sum(d for d, _ in ring['datas']) if ring else 0.0
+
+    def _syncable(self, index):
+        source = self.sources[index]
+        playlist = source['playlist']
+        return playlist is not None and not playlist.key and not playlist.init and not source['key_url'] and not source['init_url']
+
+    def _sync_collect(self, index):
+        """Download a source's segments published since the last collected one; stop at the first failure
+        so the next round retries it rather than leaving a hole."""
+        source, ring = self.sources[index], self.sync_audio.get(index)
+        segments = source['playlist'].segments if source['playlist'] else []
+        if ring is not None and segments and segments[-1].seq < ring['last']: ring = None  # numbering restarted
+        new = [s for s in segments if ring is None or s.seq > ring['last']]
+        budget = 0.0
+        for position in range(len(new) - 1, -1, -1):  # only as much as can matter
+            budget += new[position].duration
+            if budget > self.SYNC_SECONDS: new = new[position + 1:]; break
+        for segment in new:
+            if self.stopped.is_set(): return
+            try: data = _media(self.fetch(source, segment.url, max(4, min(15, segment.duration * 1.5)), attempts=1))
+            except (OSError, ValueError, urllib.error.URLError): return
+            with self.lock: self._sync_keep(index, segment, merge.audio_only(data), segment.discontinuity)
+
+    def measure_sync(self, a, b):
+        """Match the audio of sources a and b and record b's (or a's) offset to source 0; True on a match."""
+        chunks = []
+        for index in (a, b):
+            ring = self.sync_audio.get(index)
+            if not ring or self._sync_seconds(index) < self.SYNC_MIN: return False
+            with self.lock: datas = [d for _, d in ring['datas']]
+            chunks.append(audiosync.chunk(datas))
+        if None in chunks: return False
+        found = audiosync.clock_offset(*chunks)
+        if found is None: return False
+        delta = found[0]  # pts_a - pts_b
+        known = {0: 0, **self.sync}
+        if a in known: self.sync[b] = (known[a] + delta) % merge.PTS_MOD; measured = b
+        elif b in known: self.sync[a] = (known[b] - delta) % merge.PTS_MOD; measured = a
+        else: return False
+        self.sync.pop(0, None)
+        self.sync_at[measured] = time.monotonic()
+        return True
+
+    def _sync_due(self, index, now):
+        return index != 0 and (index not in self.sync or now - self.sync_at.get(index, 0) >= self.SYNC_EVERY)
+
+    def _sync_loop(self):
+        """Keep every source's offset to the chosen one known, so any switch lands on the same moment.
+
+        It keeps its own recent segments of each source, apart from playback, so switching does not
+        reset them. Sources sharing names or a clock with the chosen one need no audio."""
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(2, len(self.sources)))
+        attempted = 0.0
+        self.stopped.wait(3)  # playback's first segments come first
+        try:
+            while not self.stopped.is_set() and self.thread is not None and self.thread.is_alive():
+                now = time.monotonic()
+                kept = [i for i in list(self.kept) if self._syncable(i)]
+                # Shared segment names prove one timeline. Program dates do not: each provider stamps its own
+                # wall clock, and two restreams can agree within seconds yet show moments far apart.
+                due = [i for i in kept if self._sync_due(i, now) and i not in self.exact
+                       and not self.same_timeline(self.sources[0], self.sources[i])]
+                if due and len(kept) > 1:
+                    jobs = [pool.submit(self._sync_collect, i) for i in kept]
+                    concurrent.futures.wait(jobs, timeout=30)
+                    if now - attempted >= self.SYNC_RETRY:
+                        attempted = now
+                        for index in due:
+                            # Against the chosen source when it is playable, else any source already matched.
+                            anchors = [0] + [i for i in kept if i in self.sync and i != index]
+                            for anchor in anchors:
+                                if anchor not in kept or self._sync_seconds(anchor) < self.SYNC_MIN: continue
+                                try:
+                                    if self.measure_sync(anchor, index): break
+                                except Exception:  # noqa: BLE001 - matching must never reach playback
+                                    break
+                else:
+                    with self.lock: self.sync_audio.clear()  # nothing to match until the next check
+                self.stopped.wait(2)
+        finally:
+            pool.shutdown(wait=False)
 
     def _rebase_segment(self, source_index, source, segment, data):
         """Shift MPEG-TS PTS/DTS/PCR so cross-encoder switches keep a monotonic output timeline."""

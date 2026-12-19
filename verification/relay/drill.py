@@ -8,7 +8,7 @@ player would have seen: seconds of game played twice, seconds skipped, and the l
     python3 verification/relay/drill.py --only encoder   # scenarios whose name contains "encoder"
     python3 verification/relay/drill.py --mpv            # also play each merged stream in headless mpv
 
-Needs ffmpeg (and mpv with --mpv). Segment contents are known from how they were cut, so repeats and
+Needs ffmpeg (and mpv with --mpv). Segment contents are known from their audio frames and how they were cut, so repeats and
 gaps are measured in seconds of game time, not guessed from names or timestamps.
 """
 from __future__ import annotations
@@ -34,17 +34,23 @@ import urllib.request
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 from sportscli import relay  # noqa: E402
 
+# The app's download pool refuses private addresses; the drill's feeds are on localhost.
+relay._POOL = relay._Pool()
+
 SEGMENT = 2.0
 CONTENT_SECONDS = 90
 WINDOW = 5
 HEAD_START = 8
+# A tone whose loudness swells and fades without repeating, like commentary over crowd noise, so the
+# relay's audio matcher has something to line up; a steady tone would look the same at every offset.
+AUDIO = 'aevalsrc=exprs=0.6*sin(2*PI*440*t)*(0.15+abs(sin(2.3*t)*sin(3.7*t+1)*sin(0.61*t+2))):s=48000'
 
 
 def encode(directory, *, skip=0.0, ts_offset=0, bitrate='600k'):
     """Cut the test pattern into SEGMENT-second transport-stream segments; return [(file, content_start, duration)]."""
     directory.mkdir(parents=True, exist_ok=True)
     command = ['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25',
-               '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', str(CONTENT_SECONDS + skip)]
+               '-f', 'lavfi', '-i', AUDIO, '-t', str(CONTENT_SECONDS + skip)]
     if skip: command += ['-ss', str(skip)]
     command += ['-c:v', 'libx264', '-preset', 'ultrafast', '-b:v', bitrate, '-g', '50', '-keyint_min', '50',
                 '-sc_threshold', '0', '-c:a', 'aac', '-b:a', '64k', '-output_ts_offset', str(ts_offset), '-f', 'hls',
@@ -57,6 +63,58 @@ def encode(directory, *, skip=0.0, ts_offset=0, bitrate='600k'):
     for index, duration in enumerate(durations):
         out.append((directory / f'seg{index:03d}.ts', start, duration)); start += duration
     return out
+
+
+def audio_frames(data):
+    """The AAC (ADTS) frames of a transport stream's audio, as bytes, in order.
+
+    The relay rewrites timestamps and may cut a segment's start when it switches sources, so a segment's
+    bytes change; its coded audio frames do not, and each one stands for a known moment of the game.
+    """
+    payload, audio_pid = bytearray(), None
+    for pos in range(0, len(data) - 187, 188):
+        if data[pos] != 0x47: continue
+        pid, pusi, afc = ((data[pos + 1] & 0x1f) << 8) | data[pos + 2], data[pos + 1] & 0x40, (data[pos + 3] >> 4) & 3
+        if not afc & 1: continue
+        start = pos + 4 + ((1 + data[pos + 4]) if afc & 2 else 0)
+        if start >= pos + 188: continue
+        if pusi and data[start:start + 3] == b'\x00\x00\x01':
+            if 0xC0 <= data[start + 3] <= 0xDF:
+                audio_pid = pid if audio_pid is None else audio_pid
+                if pid == audio_pid: payload += data[start + 9 + data[start + 8]:pos + 188]
+            continue
+        if pid == audio_pid: payload += data[start:pos + 188]
+    frames, i = [], 0
+    while i + 7 <= len(payload):
+        if payload[i] != 0xFF or payload[i + 1] & 0xF0 != 0xF0: i += 1; continue
+        length = ((payload[i + 3] & 3) << 11) | (payload[i + 4] << 3) | (payload[i + 5] >> 5)
+        if length < 7 or i + length > len(payload): break
+        frames.append(bytes(payload[i:i + length])); i += length
+    return frames
+
+
+AAC_FRAME = 1024 / 48000
+
+
+def content_index(segments, label):
+    """Map each audio frame of a source's segments to (label, game second it starts at)."""
+    index = {}
+    for path, start, _ in segments:
+        for n, frame in enumerate(audio_frames(path.read_bytes())):
+            index.setdefault(hashlib.sha1(frame).digest(), (label, start + n * AAC_FRAME))
+    return index
+
+
+def identify(data, index):
+    """(label, game seconds start, duration) of an output segment from its audio frames, or unknown."""
+    hits = [(n, index.get(hashlib.sha1(frame).digest())) for n, frame in enumerate(audio_frames(data))]
+    hits = [(n, found) for n, found in hits if found]
+    if not hits: return ('unknown', 0.0, 0.0)
+    labels = [found[0] for _, found in hits]
+    label = max(set(labels), key=labels.count)
+    starts = sorted(found[1] - n * AAC_FRAME for n, found in hits if found[0] == label)
+    start = starts[len(starts) // 2]
+    return (label, start, len(audio_frames(data)) * AAC_FRAME)
 
 
 class Feed:
@@ -196,8 +254,7 @@ def run(scenario, media, seconds, fault_at, with_mpv, trace=False):
             backups.append(Feed(media['b'], [f'b{index}-{p.name}' for p, _, _ in media['b']], scenario.delay, started))
     known = {}
     for label, feed in (('primary', primary), *(('backup', feed) for feed in backups)):
-        for path, start, duration in feed.segments:
-            known.setdefault(hashlib.sha1(path.read_bytes()).hexdigest(), (label, start, duration))
+        for key, value in content_index(feed.segments, label).items(): known.setdefault(key, value)
     server = relay.Relay()
     merged_url, usable = server.add_merged([(feed.url, {}) for feed in (primary, *backups)])
     if not merged_url: return {'scenario': scenario.name, 'error': f'could not merge ({usable} usable source)'}
@@ -219,7 +276,7 @@ def run(scenario, media, seconds, fault_at, with_mpv, trace=False):
                 try: data = urllib.request.urlopen(line, timeout=25).read()
                 except OSError: continue
                 arrivals.append(time.monotonic() - begin)
-                order.append(known.get(hashlib.sha1(data).hexdigest(), ('unknown', 0.0, 0.0)))
+                order.append(identify(data, known))
         time.sleep(.5)
     if mpv_thread: mpv_thread.join(seconds + 10)
     repeated = skipped = 0.0

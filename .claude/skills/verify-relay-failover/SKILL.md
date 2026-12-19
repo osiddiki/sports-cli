@@ -48,8 +48,12 @@ Add `--segment 6` to run at broadcast segment length; the slow, hang and every-t
 
 It runs the real relay against two local live sources, breaks the primary mid-stream, and reports
 seconds repeated, seconds skipped, the longest wait and mpv stalls. Expect zero repeats and skips
-when the backup shares the primary's clock, and 1 to 5 s of repeat or skip with another encoder
-(table in `docs/relay-failover.md`). A repeat with a shared clock, or any freeze, is a regression. With three sources the relay must keep the one that lines up (`Merged.best_backup`), so "other encoder listed first, same stream second" must show no repeat.
+when the backup shares the primary's clock, and at most about a second with another encoder, once the
+audio matcher has its offset (the drill's 2 s keyframes bound it; table in `docs/relay-failover.md`).
+
+For real providers, run `python3 verification/relay/live_sync.py --tv "CBS News 24/7"` (or `--game
+league:team` during a game). It reports, for every switch, whether the audio offset was known at the cut
+and how far the game jumped, measured against direct recordings of both sources. A repeat with a shared clock, or any freeze, is a regression. With three sources the relay must keep the one that lines up (`Merged.best_backup`), so "other encoder listed first, same stream second" must show no repeat.
 
 ## Real bug or modeling error?
 

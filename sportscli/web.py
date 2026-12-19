@@ -62,7 +62,7 @@ _API = (
     Api('api/replays', SESSION, lambda web, query: web.replays_list(query.get('league', 'nba'))),
     Api('api/search', SESSION, lambda web, query: web.search(query.get('q', ''))),
     Api('api/sources', SESSION, lambda web, query: {'sources': web.listing(query).rows()}),
-    Api('api/play', SESSION, lambda web, query: web.play(query)),
+    Api('api/play', SESSION, lambda web, query: web.with_tv_url(web.play(query))),
     Api('api/app/view', SESSION, lambda web, query: web.screen().view()),
     Api('api/app/key', SESSION, lambda web, query: web.screen().key(query['k'], query.get('text'))),
     Api('api/app/exit', SESSION, lambda web, query: web.screen().exited(int(query.get('code', 0)))),
@@ -131,6 +131,14 @@ class Listing:
 
 
 class Web:
+    tv_origin = None  # this computer on the home network, which a TV can reach when a stream is AirPlayed
+
+    def with_tv_url(self, data):
+        """Add the stream's address on the home network: an AirPlay receiver fetches the stream itself and
+        cannot reach a Tailscale name or this computer's localhost, which the page may have been opened by."""
+        if self.tv_origin and str(data.get('url', '')).startswith('/'): data['tv_url'] = self.tv_origin + data['url']
+        return data
+
     def __init__(self, config, token):
         self.token, self.config = token, config
         self.player = app.App(None, config)
@@ -827,6 +835,9 @@ def start(config, host='0.0.0.0', port=PORT):
         raise OSError('a password is set, but the page would listen beyond this computer: use --web-host 127.0.0.1')
     server.daemon_threads = True
     port = server.server_address[1]
+    lan = lan_address()
+    if lan and not auth.enabled and host in ('0.0.0.0', '', '::', lan):
+        web.tv_origin = f'http://{lan}:{port}'
     return server, web, [f'http://{address}:{port}/{token}/' for address in addresses()]
 
 
@@ -842,12 +853,18 @@ def addresses():
         else: found.extend(ip for ip in me.get('TailscaleIPs') or [] if '.' in ip)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
+    lan = lan_address()
+    if lan: found.append(lan)
+    return list(dict.fromkeys(found)) or ['localhost']
+
+
+def lan_address():
+    """This computer's address on the network it reaches the internet through, or None."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.connect(('192.0.2.1', 9)); found.append(probe.getsockname()[0])
+            probe.connect(('192.0.2.1', 9)); return probe.getsockname()[0]
     except OSError:
-        pass
-    return list(dict.fromkeys(found)) or ['localhost']
+        return None
 
 
 MANIFEST = json.dumps({'name': 'Sports CLI', 'short_name': 'Sports', 'display': 'standalone',
@@ -1013,7 +1030,7 @@ header,.tabs{background:var(--bg);backdrop-filter:none;-webkit-backdrop-filter:n
 <!--LOGOUT-->
 </div></header>
 <main>
-<div id="player-wrap"><video id="video" controls playsinline autoplay></video><button type="button" id="jump-live" data-act="live"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6"/></svg>Jump to live</button></div>
+<div id="player-wrap"><video id="video" controls playsinline autoplay x-webkit-airplay="allow"></video><button type="button" id="jump-live" data-act="live"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6"/></svg>Jump to live</button></div>
 <div id="status" role="status" aria-live="polite"></div>
 <div id="view"></div>
 </main>
@@ -1116,10 +1133,19 @@ function requestPlayback(session) {
     }
   });
 }
+function wireless() {
+  return !!video.webkitCurrentPlaybackTargetIsWireless || video.remote?.state === 'connected';
+}
+function streamUrl(session) {
+  // A TV playing over AirPlay fetches the stream itself; give it the home-network address.
+  return wireless() && session.tvUrl ? session.tvUrl : session.url;
+}
 function watchPlayback(session) {
   if (playback !== session || !session?.url || session.userPaused || session.retryTimer ||
       session.resolving || document.hidden || video.ended) return;
   clearTimeout(session.stallTimer);
+  // The TV plays the stream, not this page: reloading here would end AirPlay.
+  if (wireless()) { session.stallTimer = null; return; }
   session.stallTimer = setTimeout(() => {
     session.stallTimer = null;
     if (!document.hidden) retryPlayback(session, true, true);
@@ -1187,14 +1213,15 @@ function retryPlayback(session, restart, renew = false) {
       if (playback !== session || session.userPaused) return;
       if (!data) { retryPlayback(session, true, true); return; }
       session.url = data.url;
+      session.tvUrl = data.tv_url;
       session.note = data.note;
     }
     if (!session.isLive && session.started && video.currentTime > 0) session.resumeAt = video.currentTime;
     session.restarting = true;
     try {
       if (hls) { clearHls(); startHls(session); }
-      else if (video.getAttribute('src') === session.url) video.load();
-      else video.src = session.url;
+      else if (video.getAttribute('src') === streamUrl(session)) video.load();
+      else video.src = streamUrl(session);
     } finally {
       session.restarting = false;
     }
@@ -1487,6 +1514,7 @@ async function play(query, i, button, isLive = true, revision) {
     const data = await api(path);
     if (playback !== session) return;
     session.url = data.url;
+    session.tvUrl = data.tv_url;
     session.note = data.note;
     const progressive = /\.(mp4|m4v|webm|mkv)([?#]|$)/i.test(data.url);
     if (data.subtitles) {
@@ -1498,12 +1526,12 @@ async function play(query, i, button, isLive = true, revision) {
       }
       if (track) track.src = data.subtitles;
     } else if (video.querySelectorAll) video.querySelectorAll('track').forEach(t => t.remove());
-    if (progressive) video.src = data.url;
+    if (progressive) video.src = streamUrl(session);
     else {
       const Hls = await hlsLoad;
       if (playback !== session) return;
       if (Hls?.isSupported()) { session.Hls = Hls; startHls(session); }
-      else if (video.canPlayType('application/vnd.apple.mpegurl')) video.src = data.url;
+      else if (video.canPlayType('application/vnd.apple.mpegurl')) video.src = streamUrl(session);
       else { say('This browser cannot play HLS video.'); return; }
     }
     jumpLiveBtn.style.display = isLive && !progressive ? 'inline-flex' : 'none';
@@ -1561,6 +1589,21 @@ video.addEventListener('timeupdate', () => {
   }
 });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) watchPlayback(playback); });
+function playbackTargetChanged() {
+  const session = playback;
+  if (!session?.url || hls) return;
+  clearTimeout(session.stallTimer); session.stallTimer = null;
+  const wanted = streamUrl(session);
+  if (video.getAttribute('src') === wanted) return;
+  // Hand the TV an address it can reach; it resumes at the live edge, or where a replay was.
+  if (!session.isLive && video.currentTime > 0) session.resumeAt = video.currentTime;
+  session.restarting = true;
+  try { video.src = wanted; } finally { session.restarting = false; }
+  requestPlayback(session);
+}
+video.addEventListener('webkitcurrentplaybacktargetiswirelesschanged', playbackTargetChanged);
+video.remote?.addEventListener?.('connect', playbackTargetChanged);
+video.remote?.addEventListener?.('disconnect', playbackTargetChanged);
 document.addEventListener('click', ev => {
   const el = ev.target?.closest?.('[data-act]');
   if (!el) return;

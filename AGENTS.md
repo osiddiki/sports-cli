@@ -59,6 +59,7 @@ To recheck screens and keys the same way each time, run the scripted walks in th
 - `sportscli/replays.py`: replay catalog listings, search, and per-replay server discovery.
 - `sportscli/relay.py`: session-only local HLS relay for tokenized, image-wrapped streams, with pooled keep-alive connections and merged live sessions.
 - `sportscli/merge.py`: playlist parsing and the verified output timeline used to fail over between equivalent live sources by segment name, program date, transport-stream timestamp, or live-edge distance.
+- `sportscli/audiosync.py`: lines up two live sources from different providers by their sound. It decodes recent audio with ffmpeg or mpv, cross-correlates loudness changes, and states the delay as a mapping between the sources' timestamp clocks. `Merged._sync_loop` keeps each source's offset current in the background, using its own audio-only copies of recent segments, and `Merged.align` and `_cut_at` use the offset to resume at the matched moment, cut at the nearest keyframe. Program dates from different providers are not trusted as one clock; only shared segment names skip matching. `verification/relay/live_sync.py` measures a real switch's jump against direct recordings of both sources.
 - `sportscli/grading.py`: on-demand playlist and segment checks, local grades and ranking.
 - `sportscli/checks.py`: two-hour on-disk memory of source check results in the user cache directory, keyed by a hash so no URL or token is stored.
 - `sportscli/ad_mute.py`: optional mpv muting for complete replay playlists with explicit ad cues.
