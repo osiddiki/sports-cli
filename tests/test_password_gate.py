@@ -79,7 +79,7 @@ class PasswordGateTests(unittest.TestCase):
         rows = table('tok')
         self.assertEqual(len(rows), len({(method, path) for method, path, _access, _kind in rows}))
         for _method, _path, access, kind in rows:
-            self.assertIn(access, (web.PUBLIC, web.SESSION))
+            self.assertIn(access, (web.PUBLIC, web.SESSION, getattr(web, 'STREAM', web.SESSION)))
             self.assertIn(kind, ('exact', 'prefix'))
 
     def declared_access(self, rows, probe, path):
@@ -121,6 +121,38 @@ class PasswordGateTests(unittest.TestCase):
         if getattr(web, 'password_routes', None) is not None:
             self.assertEqual(self.fetch('GET', '/favicon.ico', 'https'), 204)
             self.assertEqual(self.fetch('GET', '/login', 'https'), 200)
+
+    def get(self, path):
+        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        connection.request('GET', path, headers={'X-Forwarded-Proto': 'https'})
+        response = connection.getresponse()
+        body = response.read()
+        connection.close()
+        return response.status, body
+
+    def test_a_tv_link_reaches_its_own_stream_without_a_session_and_nothing_else(self):
+        # An AirPlay receiver fetches the stream itself and has no session cookie.
+        sources = {'https://cdn.example/live/index.m3u8': b'#EXTM3U\n#EXTINF:2,\nseg1.ts\n',
+                   'https://cdn.example/live/seg1.ts': b'\x47' * 188,
+                   'https://cdn.example/other/index.m3u8': b'#EXTM3U\n#EXTINF:2,\nseg9.ts\n'}
+        def download(url, *args, **kwargs): return sources[url]
+        with mock.patch.object(web.providers, 'public_url', return_value=True), \
+                mock.patch.object(web.relay, '_download', side_effect=download):
+            mine = self.web.register('https://cdn.example/live/index.m3u8', {}, '.m3u8')
+            other = self.web.register('https://cdn.example/other/index.m3u8', {}, '.m3u8')
+            tv = self.web.with_tv_url({'url': mine})['tv_url']
+            self.assertTrue(tv.startswith('/tok/tv/'))
+            status, body = self.get(tv)
+            self.assertEqual(status, 200)
+            segment = next(line for line in body.decode().splitlines() if line and not line.startswith('#'))
+            self.assertTrue(segment.startswith(tv.rsplit('/', 1)[0] + '/'), 'segments stay under the same link')
+            self.assertEqual(self.get(segment), (200, b'\x47' * 188))
+            link = tv.split('/')[3]
+            self.assertEqual(self.get(f'/tok/tv/{link}/{other.rsplit("/", 1)[1]}')[0], 404, 'another stream')
+            self.assertEqual(self.get('/tok/tv/forged/' + mine.rsplit('/', 1)[1])[0], 404, 'a made-up link')
+            self.assertNotEqual(self.get(mine)[0], 200, 'the session path still needs a session')
+            self.web.tv_links[link]['used'] -= web.TV_LINK_IDLE + 1
+            self.assertEqual(self.get(tv)[0], 404, 'an idle link expires')
 
     def test_a_refused_post_does_not_run_its_body_as_the_next_request(self):
         smuggled = (

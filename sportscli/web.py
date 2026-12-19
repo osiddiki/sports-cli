@@ -39,6 +39,13 @@ URI_ATTRIBUTE = re.compile(r'URI="([^"]+)"')
 COMPRESSIBLE_ROUTES = {'api/leagues', 'api/games', 'api/channels', 'api/sources', 'api/replays', 'api/search'}
 PUBLIC = 'public'
 SESSION = 'session'
+# No session: the path carries a random link to one stream, issued to a signed-in page for an AirPlay
+# receiver, which fetches the stream itself and has no session cookie. Web.tv_stream checks it.
+STREAM = 'stream'
+TV_LINK_LIFETIME = 12 * 3600  # a link never outlives an evening
+TV_LINK_IDLE = 3600           # and stops working an hour after its last use
+TV_LINK_LIMIT = 64
+TV_LINK_KEYS = 4000           # playlists and segments one link may reach, newest kept
 
 
 class Route(NamedTuple):
@@ -82,6 +89,7 @@ def password_routes(token):
         Route('GET', f'/{token}/index.html', SESSION, 'exact'),
         Route('GET', f'/{token}/manifest.json', SESSION, 'exact'),
         Route('GET', f'/{token}/p/', SESSION, 'prefix'),
+        Route('GET', f'/{token}/tv/', STREAM, 'prefix'),
         Route('GET', f'/{token}/media/', SESSION, 'prefix'),
     ]
     routes.extend(Route('GET', f'/{token}/{api.name}', api.access, 'exact') for api in _API)
@@ -131,19 +139,53 @@ class Listing:
 
 
 class Web:
-    tv_origin = None  # this computer on the home network, which a TV can reach when a stream is AirPlayed
+    tv_origin = None    # this computer on the home network, which a TV can reach when a stream is AirPlayed
+    tv_links_on = False  # password mode: hand the TV a random link to the stream instead
 
     def with_tv_url(self, data):
-        """Add the stream's address on the home network: an AirPlay receiver fetches the stream itself and
-        cannot reach a Tailscale name or this computer's localhost, which the page may have been opened by."""
-        if self.tv_origin and str(data.get('url', '')).startswith('/'): data['tv_url'] = self.tv_origin + data['url']
+        """Add an address an AirPlay receiver can play. It fetches the stream itself: without a password it
+        needs the home-network address (it cannot reach a Tailscale name or localhost); with one it has no
+        session cookie, so it gets a random link to this stream alone."""
+        url = str(data.get('url', ''))
+        if self.tv_origin and url.startswith('/'):
+            data['tv_url'] = self.tv_origin + url
+        elif self.tv_links_on and url.startswith(f'/{self.token}/p/'):
+            name = url[len(f'/{self.token}/p/'):]
+            data['tv_url'] = f'/{self.token}/tv/{self.issue_tv_link(name.split(".")[0])}/{name}'
         return data
+
+    def issue_tv_link(self, key):
+        link = secrets.token_urlsafe(32)
+        now = time.monotonic()
+        with self.lock:
+            self.tv_links[link] = {'keys': OrderedDict([(key, None)]), 'made': now, 'used': now}
+            while len(self.tv_links) > TV_LINK_LIMIT: self.tv_links.popitem(last=False)
+        return link
+
+    def tv_stream(self, rest):
+        """Serve one playlist or segment through a TV link; LookupError when the link does not cover it."""
+        link, _, name = rest.partition('/')
+        key = name.split('.')[0]
+        now = time.monotonic()
+        with self.lock:
+            entry = self.tv_links.get(link)
+            if (entry is None or key not in entry['keys'] or now - entry['made'] > TV_LINK_LIFETIME
+                    or now - entry['used'] > TV_LINK_IDLE):
+                raise LookupError('no such stream')
+            entry['used'] = now
+            keys = entry['keys']
+        def reached(child):
+            with self.lock:
+                keys[child] = None; keys.move_to_end(child)
+                while len(keys) > TV_LINK_KEYS: keys.popitem(last=False)
+        return self.proxy(key, prefix=f'/{self.token}/tv/{link}/', reached=reached)
 
     def __init__(self, config, token):
         self.token, self.config = token, config
         self.player = app.App(None, config)
         self.lock = threading.Lock()
         self.listings, self.proxied = {}, OrderedDict()
+        self.tv_links = OrderedDict()  # random link -> {'keys': OrderedDict of proxy keys, 'made', 'used'}
         self.games, self.channels = {}, (0, [])
         self.game_cache, self.game_threads, self.replay_cache = {}, {}, {}
         self.replay_games = OrderedDict()
@@ -429,7 +471,7 @@ class Web:
     def _fetch_ppv(self, url, headers, timeout=20, limit=relay.MAX_SEGMENT):
         return relay.fetch_resolver(url, app.RESOLVER, headers, timeout, limit)
 
-    def register(self, url, headers, suffix, *, allow_local=False):
+    def register(self, url, headers, suffix, *, allow_local=False, prefix=None, reached=None):
         if not self._local_target(url, allow_local=allow_local):
             if not providers.public_url(url, any_port=True, require_dns=True):
                 raise ValueError('non-public proxy target rejected')
@@ -439,9 +481,10 @@ class Web:
             self.proxied.move_to_end(key)
             while len(self.proxied) > PROXY_LIMIT:
                 self.proxied.popitem(last=False)
-        return f'/{self.token}/p/{key}{suffix}'
+        if reached is not None: reached(key)
+        return f'{prefix or f"/{self.token}/p/"}{key}{suffix}'
 
-    def proxy(self, key):
+    def proxy(self, key, prefix=None, reached=None):
         with self.lock:
             target = self.proxied.get(key)
             if not target: raise KeyError('stream expired; choose the source again')
@@ -451,26 +494,27 @@ class Web:
         if local is not None:
             data, kind = local.get(url[len(local.base):])
             if data.lstrip()[:7] == b'#EXTM3U':
-                return self.rewrite(data.decode('utf8', 'replace'), url, headers, allow_local=True), 'application/vnd.apple.mpegurl'
+                return self.rewrite(data.decode('utf8', 'replace'), url, headers, allow_local=True, prefix=prefix, reached=reached), 'application/vnd.apple.mpegurl'
             return data, kind
         if self._ppv_resolver(url):
             data = self._fetch_ppv(url, headers)
             if data.lstrip()[:7] == b'#EXTM3U':
-                return self.rewrite(data.decode('utf8', 'replace'), url, headers, allow_local=True), 'application/vnd.apple.mpegurl'
+                return self.rewrite(data.decode('utf8', 'replace'), url, headers, allow_local=True, prefix=prefix, reached=reached), 'application/vnd.apple.mpegurl'
             try: return relay.unwrap_segment(data), 'video/mp2t'
             except ValueError: return data, 'application/octet-stream'
         data = relay._download(url, headers=headers, timeout=20)
         if data.lstrip()[:7] == b'#EXTM3U':
-            return self.rewrite(data.decode('utf8', 'replace'), url, headers), 'application/vnd.apple.mpegurl'
+            return self.rewrite(data.decode('utf8', 'replace'), url, headers, prefix=prefix, reached=reached), 'application/vnd.apple.mpegurl'
         try: return relay.unwrap_segment(data), 'video/mp2t'
         except ValueError: return data, 'application/octet-stream'
 
-    def rewrite(self, text, base, headers, *, allow_local=False):
+    def rewrite(self, text, base, headers, *, allow_local=False, prefix=None, reached=None):
         def link(uri, line):
             target = urllib.parse.urljoin(base, uri.strip())
             playlist = '.m3u8' in urllib.parse.urlsplit(target).path or line.startswith('#EXT-X-STREAM-INF') \
                 or line.startswith('#EXT-X-I-FRAME') or line.startswith('#EXT-X-MEDIA')
-            return self.register(target, headers, '.m3u8' if playlist else '.ts', allow_local=allow_local)
+            return self.register(target, headers, '.m3u8' if playlist else '.ts', allow_local=allow_local,
+                                 prefix=prefix, reached=reached)
         out, previous = [], ''
         for line in text.splitlines():
             if line.startswith('#'):
@@ -818,6 +862,10 @@ def start(config, host='0.0.0.0', port=PORT):
                 if path.startswith('p/'):
                     body, kind = web.proxy(path[2:].split('.')[0])
                     return self.reply(200, body, kind)
+                if path.startswith('tv/'):
+                    try: body, kind = web.tv_stream(path[3:])
+                    except LookupError: return self.reply(404, b'Not found', 'text/plain')
+                    return self.reply(200, body, kind)
                 handler = _API_HANDLERS.get(path)
                 if handler is None: return self.reply(404, b'Not found', 'text/plain')
                 self.reply(200, json.dumps(handler(web, query)).encode(), 'application/json', compress=path in COMPRESSIBLE_ROUTES)
@@ -838,6 +886,7 @@ def start(config, host='0.0.0.0', port=PORT):
     lan = lan_address()
     if lan and not auth.enabled and host in ('0.0.0.0', '', '::', lan):
         web.tv_origin = f'http://{lan}:{port}'
+    web.tv_links_on = auth.enabled
     return server, web, [f'http://{address}:{port}/{token}/' for address in addresses()]
 
 
