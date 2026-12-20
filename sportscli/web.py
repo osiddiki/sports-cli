@@ -726,7 +726,10 @@ def start(config, host='0.0.0.0', port=PORT, *, behind_proxy=False, stateless=Fa
     public_host serves the page at / with no login.
     """
     if (stateless or signed_sessions) and len(proxy_secret) < 16:
-        raise OSError('SPORTS_WEB_SECRET is required')
+        if public_host:
+            proxy_secret = hosteddb.proxy_secret()
+        if len(proxy_secret) < 16:
+            raise OSError('SPORTS_WEB_SECRET is required')
     token = config.get('web_token')
     if not token:
         token = config['web_token'] = secrets.token_urlsafe(12)

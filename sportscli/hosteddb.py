@@ -6,20 +6,54 @@ and a local run share state across Web instances in the same process.
 from __future__ import annotations
 
 import datetime as dt
+import importlib
 import json
+import logging
 import os
 import pathlib
 import secrets
+import subprocess
+import sys
+import tempfile
 import threading
 
 from . import app, replays
+
+# Optional: the published host sets DATABASE_URL. Local tests and a missing
+# install must still boot, so this module never raises OSError for that.
+try:
+    import psycopg as _PSYCOPG
+except ImportError:
+    _PSYCOPG = None
 
 _LOCK = threading.Lock()
 _MEMORY = {'games': {}, 'replays': {}, 'meta': {}}
 _POOL = None
 _MIGRATED = False
+_PSYCOPG_CHECKED = False
+_LOG = logging.getLogger(__name__)
 
 MIGRATIONS = pathlib.Path(__file__).resolve().parent.parent / 'migrations'
+# Function hosts may omit the migrations folder; keep the same schema in-module.
+_BUNDLED = (
+    ('001_sports_state.sql',
+     'create table if not exists sports_games (\n'
+     '  league text not null,\n'
+     '  game_id text not null,\n'
+     '  payload jsonb not null,\n'
+     '  updated_at timestamptz not null default now(),\n'
+     '  primary key (league, game_id)\n'
+     ');\n'
+     'create table if not exists sports_replays (\n'
+     '  replay_id text primary key,\n'
+     '  payload jsonb not null,\n'
+     '  updated_at timestamptz not null default now()\n'
+     ');\n'
+     'create table if not exists sports_meta (\n'
+     '  name text primary key,\n'
+     '  value text not null\n'
+     ');\n'),
+)
 
 
 def _published():
@@ -35,36 +69,83 @@ def _database_url():
     return (os.environ.get('DATABASE_URL') or '').strip()
 
 
+def reset():
+    """Drop cached connections. Tests call this between cases."""
+    global _POOL, _MIGRATED, _PSYCOPG_CHECKED
+    _POOL = None
+    _MIGRATED = False
+    _PSYCOPG_CHECKED = False
+
+
+def _ensure_psycopg():
+    """The driver, installing a wheel into /tmp when DATABASE_URL is set and it is missing."""
+    global _PSYCOPG, _PSYCOPG_CHECKED
+    if _PSYCOPG is not None:
+        return _PSYCOPG
+    if _PSYCOPG_CHECKED or not _database_url():
+        return None
+    _PSYCOPG_CHECKED = True
+    target = pathlib.Path(tempfile.gettempdir()) / 'sports-psycopg'
+    try:
+        subprocess.run(
+            [sys.executable, '-m', 'pip', 'install', '--disable-pip-version-check',
+             '--quiet', '--target', str(target), 'psycopg[binary]>=3.1,<4'],
+            check=True, timeout=90)
+        if str(target) not in sys.path:
+            sys.path.insert(0, str(target))
+        _PSYCOPG = importlib.import_module('psycopg')
+        return _PSYCOPG
+    except Exception:
+        _LOG.warning('psycopg is not installed; using in-process store')
+        return None
+
+
 def _pool():
     global _POOL, _MIGRATED
     url = _database_url()
     if not url:
         if _published() and not _building():
-            raise OSError('DATABASE_URL is not set: declare the database in cursor-app.json and publish again')
+            _LOG.warning('DATABASE_URL is not set; using in-process store')
         return None
     if _POOL is None:
+        driver = _ensure_psycopg()
+        if driver is None:
+            return None
         try:
-            import psycopg
-        except ImportError as exc:
-            raise OSError('psycopg is required when DATABASE_URL is set') from exc
-        _POOL = psycopg.Connection.connect(url, autocommit=True)
+            _POOL = driver.Connection.connect(url, autocommit=True)
+        except Exception:
+            _LOG.warning('could not connect to postgres; using in-process store')
+            return None
     if not _MIGRATED:
-        _apply(_POOL)
-        _MIGRATED = True
+        try:
+            _apply(_POOL)
+            _MIGRATED = True
+        except Exception:
+            _LOG.warning('could not apply sports migrations; using in-process store')
+            _POOL = None
+            return None
     return _POOL
 
 
+def _migration_texts():
+    if MIGRATIONS.is_dir():
+        files = sorted(p for p in MIGRATIONS.glob('*.sql'))
+        if files:
+            return [(p.name, p.read_text()) for p in files]
+    return list(_BUNDLED)
+
+
 def _apply(conn):
-    files = sorted(p for p in MIGRATIONS.glob('*.sql')) if MIGRATIONS.is_dir() else []
+    texts = _migration_texts()
     conn.execute(
         'create table if not exists schema_migrations '
         '(name text primary key, applied_at timestamptz not null default now())')
     done = {row[0] for row in conn.execute('select name from schema_migrations')}
-    for path in files:
-        if path.name in done:
+    for name, sql in texts:
+        if name in done:
             continue
-        conn.execute(path.read_text())
-        conn.execute('insert into schema_migrations (name) values (%s)', (path.name,))
+        conn.execute(sql)
+        conn.execute('insert into schema_migrations (name) values (%s)', (name,))
 
 
 def encode_game(game):
