@@ -1,9 +1,11 @@
 import http.client
+import json
 import pathlib
 import socket
 import tempfile
 import threading
 import unittest
+from collections import OrderedDict
 from unittest import mock
 
 from sportscli import app, web, webauth
@@ -178,6 +180,20 @@ class PasswordGateTests(unittest.TestCase):
                 self.assertEqual(self.get(f'/tok/tv/{link}/media/show%20e02.mp4')[0], 404, 'another episode')
                 self.assertEqual(self.get('/tok/tv/forged/media/show%20e01.mp4')[0], 404, 'a made-up link')
                 self.assertNotEqual(self.get('/tok/media/show%20e01.mp4')[0], 200, 'the session path still needs a session')
+                # A server restart (the nightly one, an update) keeps the episode playing on the TV.
+                saved = self.web.tv_links_file()
+                self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+                restarted = web.Web.__new__(web.Web)
+                restarted.lock, restarted.tv_links, restarted.tv_links_on = threading.Lock(), OrderedDict(), True
+                self.assertEqual(restarted.restore_tv_links(), 1)
+                self.assertEqual(restarted.tv_media(f'{link}/media/show%20e01.mp4'), 'show e01.mp4')
+                with self.assertRaises(LookupError): restarted.tv_media(f'{link}/media/show%20e02.mp4')
+                entry = json.loads(saved.read_text())
+                entry[link]['made'] -= web.TV_LINK_LIFETIME
+                saved.write_text(json.dumps(entry))
+                expired = web.Web.__new__(web.Web)
+                expired.lock, expired.tv_links, expired.tv_links_on = threading.Lock(), OrderedDict(), True
+                self.assertEqual(expired.restore_tv_links(), 0, 'a link past its lifetime stays gone')
                 self.web.tv_links[link]['used'] -= web.TV_LINK_IDLE + 1
                 self.assertEqual(self.get(tv)[0], 404, 'an idle link expires')
 

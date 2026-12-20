@@ -223,7 +223,46 @@ class Web:
             self.tv_links[link] = {'keys': OrderedDict([(key, None)] if key else []), 'media': frozenset(media),
                                    'made': now, 'used': now}
             while len(self.tv_links) > TV_LINK_LIMIT: self.tv_links.popitem(last=False)
+        if media: self.save_tv_links()
         return link
+
+    @staticmethod
+    def tv_links_file():
+        return app.CONFIG.with_name('tv-links.json')
+
+    def save_tv_links(self):
+        """Keep episode links on disk, so a TV playing one carries on after this server restarts (a live
+        stream's link cannot: its source is resolved again). Owner-only, like the config."""
+        if not self.tv_links_on: return
+        now, wall = time.monotonic(), time.time()
+        with self.lock:
+            kept = {link: {'media': sorted(entry['media']), 'made': wall - (now - entry['made'])}
+                    for link, entry in self.tv_links.items()
+                    if entry['media'] and now - entry['made'] < TV_LINK_LIFETIME}
+        path = self.tv_links_file()
+        try:
+            temporary = path.with_suffix('.tmp')
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w') as out: json.dump(kept, out)
+            os.replace(temporary, path)
+        except OSError:
+            pass
+
+    def restore_tv_links(self):
+        """Episode links saved by an earlier run of this server, still within their lifetime."""
+        try: saved = json.loads(self.tv_links_file().read_text())
+        except (OSError, ValueError): return 0
+        now, wall, restored = time.monotonic(), time.time(), 0
+        with self.lock:
+            for link, entry in (saved.items() if isinstance(saved, dict) else ()):
+                try: age, media = wall - float(entry['made']), frozenset(str(m) for m in entry['media'])
+                except (KeyError, TypeError, ValueError): continue
+                if 0 <= age < TV_LINK_LIFETIME and media and link not in self.tv_links:
+                    # Idle time starts again now: the TV may have been waiting out the restart.
+                    self.tv_links[link] = {'keys': OrderedDict(), 'media': media, 'made': now - age, 'used': now}
+                    restored += 1
+        if restored: telemetry.event('tv_link_restored', count=restored)
+        return restored
 
     def _tv_link(self, link, covers):
         """The live link entry when it covers what was asked for; LookupError otherwise."""
@@ -1014,6 +1053,7 @@ def start(config, host='0.0.0.0', port=PORT):
     if lan and not auth.enabled and host in ('0.0.0.0', '', '::', lan):
         web.tv_origin = f'http://{lan}:{port}'
     web.tv_links_on = auth.enabled
+    if web.tv_links_on: web.restore_tv_links()
     if auth.enabled and lan and os.environ.get('SPORTS_WEB_TV_PORT', '') != '0':
         tv_port = int(os.environ.get('SPORTS_WEB_TV_PORT') or (port + TV_PORT_OFFSET if port else 0))
 
