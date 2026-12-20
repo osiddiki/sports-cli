@@ -1,41 +1,52 @@
-"""Phone-friendly web page served from this computer: browse games and TV channels, play in the browser.
+"""Web page for browsing games and TV channels and playing in the browser.
 
-Every request path starts with a secret token, so only people given the link can use it. Streams play
-through /p/, which fetches each playlist and segment with the headers the source needs (a browser
-cannot send Referer itself) and rewrites playlist links to come back through the same proxy.
+Locally, every request path starts with a secret token so only people given the link can use it.
+The hosted public app serves the same page at / with no login. Streams play through /p/, which
+fetches each playlist and segment with the headers the source needs (a browser cannot send
+Referer itself) and rewrites playlist links to come back through the same proxy.
 """
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 import datetime as dt
 import gzip
-import html
-import ipaddress
-import http.cookies
 import hashlib
+import hmac
+import html
 import http.client
+import http.cookies
 import http.server
+import ipaddress
 import json
+import os
+import pathlib
 import re
 import secrets
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
+import zlib
 from collections import OrderedDict
 from http import HTTPStatus
 from typing import NamedTuple
 
-from . import app, providers, relay, remote, replays, smart_search, tv, webauth
+from . import app, hosteddb, providers, relay, remote, replays, smart_search, tv, webauth
 
 PORT = 8765
 MIN_VISIBLE = 5
 CHANNEL_TTL = 600
 PROXY_LIMIT = 8000
+TICKET_SECONDS = 14400
+MAX_TICKET_CHARS = 6000
+TICKET_BYTES = 16384
 URI_ATTRIBUTE = re.compile(r'URI="([^"]+)"')
+TOKEN_TEXT = re.compile(r'[A-Za-z0-9_-]{8,128}')
 COMPRESSIBLE_ROUTES = {'api/leagues', 'api/games', 'api/channels', 'api/sources', 'api/replays', 'api/search'}
 PUBLIC = 'public'
 SESSION = 'session'
@@ -87,8 +98,27 @@ def password_routes(token):
     return routes
 
 
-def route_access(method, path, token):
-    for route_method, route_path, access, kind in password_routes(token):
+def hosted_routes(token):
+    """Public hosted page: the app is at / and also under /{token}/ for bookmarks."""
+    prefixes = ['']
+    if token:
+        prefixes.append(f'/{token}')
+    routes = [Route('GET', '/favicon.ico', PUBLIC, 'exact')]
+    for prefix in prefixes:
+        routes.extend([
+            Route('GET', prefix or '/', PUBLIC, 'exact'),
+            Route('GET', f'{prefix}/', PUBLIC, 'exact'),
+            Route('GET', f'{prefix}/index.html', PUBLIC, 'exact'),
+            Route('GET', f'{prefix}/manifest.json', PUBLIC, 'exact'),
+            Route('GET', f'{prefix}/p/', PUBLIC, 'prefix'),
+        ])
+        routes.extend(Route('GET', f'{prefix}/{api.name}', PUBLIC, 'exact') for api in _API)
+    return routes
+
+
+def route_access(method, path, token, *, public_host=False):
+    table = hosted_routes(token) if public_host else password_routes(token)
+    for route_method, route_path, access, kind in table:
         if method != route_method:
             continue
         if kind == 'exact' and path == route_path:
@@ -96,6 +126,110 @@ def route_access(method, path, token):
         if kind == 'prefix' and path.startswith(route_path):
             return access
     return None
+
+
+def csrf_ok(headers):
+    """State-changing requests must be same-origin. Never compare Origin to Host: the host header is the provider's."""
+    site = (headers.get('Sec-Fetch-Site') or '').strip().lower()
+    if site in ('same-origin', 'none'):
+        return True
+    if site:
+        return False
+    origin = (headers.get('Origin') or '').strip()
+    return bool(origin) and origin.lower() != 'null'
+
+
+def password_transport_ok(client_host, forwarded_proto, behind_proxy, bound_loopback):
+    """Password mode requires https. A home tunnel must be loopback. A host that overwrites the forwarded proto may opt in."""
+    if forwarded_proto != 'https':
+        return False
+    if behind_proxy:
+        return True
+    return bound_loopback and webauth.is_loopback(client_host)
+
+
+def _seal_key(secret, label):
+    return hashlib.sha256(label + secret.encode()).digest()
+
+
+def _keystream(key, nonce, size):
+    blocks, counter = [], 0
+    while sum(len(block) for block in blocks) < size:
+        blocks.append(hmac.new(key, nonce + counter.to_bytes(4, 'big'), hashlib.sha256).digest())
+        counter += 1
+    return b''.join(blocks)[:size]
+
+
+def _inflate(data):
+    stream = zlib.decompressobj()
+    plain = stream.decompress(data, TICKET_BYTES)
+    if stream.unconsumed_tail or stream.unused_data:
+        raise ValueError('bad ticket')
+    return plain
+
+
+def seal_proxy(url, headers, secret, exp):
+    """A playback address any host instance can open, without the upstream URL appearing in the path."""
+    payload = json.dumps({'u': url, 'h': headers, 'e': exp}, separators=(',', ':'), sort_keys=True).encode()
+    compressed = zlib.compress(payload, 9)
+    key = _seal_key(secret, b'sports-proxy\0')
+    nonce = secrets.token_bytes(16)
+    cipher = bytes(left ^ right for left, right in zip(compressed, _keystream(key, nonce, len(compressed))))
+    mac = hmac.new(key, b'\x01' + nonce + cipher, hashlib.sha256).digest()
+    ticket = base64.urlsafe_b64encode(nonce + mac + cipher).decode().rstrip('=')
+    if len(ticket) > MAX_TICKET_CHARS:
+        raise ValueError('stream address is too long to proxy')
+    return ticket
+
+
+def open_proxy(ticket, secret, now):
+    try:
+        raw = base64.urlsafe_b64decode(ticket + '=' * (-len(ticket) % 4))
+    except (ValueError, TypeError):
+        raise ValueError('bad ticket')
+    if len(raw) < 48:
+        raise ValueError('bad ticket')
+    nonce, mac, cipher = raw[:16], raw[16:48], raw[48:]
+    key = _seal_key(secret, b'sports-proxy\0')
+    want = hmac.new(key, b'\x01' + nonce + cipher, hashlib.sha256).digest()
+    if not hmac.compare_digest(mac, want):
+        raise ValueError('bad ticket')
+    try:
+        data = json.loads(_inflate(bytes(left ^ right for left, right in zip(cipher, _keystream(key, nonce, len(cipher))))))
+    except (zlib.error, ValueError, TypeError):
+        raise ValueError('bad ticket')
+    if not isinstance(data, dict):
+        raise ValueError('bad ticket')
+    exp, url, headers = data.get('e'), data.get('u'), data.get('h')
+    if not isinstance(exp, int) or isinstance(exp, bool) or exp < now:
+        raise ValueError('expired')
+    if not isinstance(url, str) or not isinstance(headers, dict):
+        raise ValueError('bad ticket')
+    if not all(isinstance(name, str) and isinstance(value, str) for name, value in headers.items()):
+        raise ValueError('bad ticket')
+    return url, headers
+
+
+def sign_hosted_session(generation, secret, now):
+    exp = int(now) + webauth.SESSION_SECONDS
+    body = f'{exp}.{generation}'
+    sig = hmac.new(_seal_key(secret, b'sports-session\0'), body.encode(), hashlib.sha256).hexdigest()
+    return f's1.{body}.{sig}'
+
+
+def hosted_session_ok(token, secret, generation, now):
+    parts = token.split('.') if isinstance(token, str) else []
+    if len(parts) != 4 or parts[0] != 's1' or parts[2] != generation:
+        return False
+    try:
+        exp = int(parts[1])
+    except ValueError:
+        return False
+    if exp < now:
+        return False
+    body = f'{parts[1]}.{parts[2]}'
+    want = hmac.new(_seal_key(secret, b'sports-session\0'), body.encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(parts[3], want)
 
 
 class Listing:
@@ -130,8 +264,12 @@ class Listing:
 
 
 class Web:
-    def __init__(self, config, token):
+    def __init__(self, config, token, *, stateless=False, proxy_secret='', store=None, public_host=False):
         self.token, self.config = token, config
+        self.stateless, self.proxy_secret = stateless, proxy_secret
+        self.store = store
+        self.public_host = public_host
+        self.base_path = '/' if public_host else f'/{token}/'
         self.player = app.App(None, config)
         self.lock = threading.Lock()
         self.listings, self.proxied = {}, OrderedDict()
@@ -140,6 +278,48 @@ class Web:
         self.team_index = None
         self.checks = concurrent.futures.ThreadPoolExecutor(6)
         self.remote = None
+
+    def _remember_game(self, league, game):
+        with self.lock:
+            self.games[(league, game.id)] = game
+        if self.store is not None:
+            self.store.put_game(league, game)
+
+    def _lookup_game(self, league, game_id):
+        with self.lock:
+            found = self.games.get((league, game_id))
+        if found is not None:
+            return found
+        if self.store is None:
+            return None
+        game = self.store.get_game(league, game_id)
+        if game is not None:
+            with self.lock:
+                self.games[(league, game.id)] = game
+        return game
+
+    def _remember_replay(self, replay_id, game):
+        with self.lock:
+            self.replay_games[replay_id] = game
+            self.replay_games.move_to_end(replay_id)
+            while len(self.replay_games) > 250:
+                self.replay_games.popitem(last=False)
+        if self.store is not None:
+            self.store.put_replay(replay_id, game)
+
+    def _lookup_replay(self, replay_id):
+        with self.lock:
+            found = self.replay_games.get(replay_id)
+        if found is not None:
+            return found
+        if self.store is None:
+            return None
+        game = self.store.get_replay(replay_id)
+        if game is not None:
+            with self.lock:
+                self.replay_games[replay_id] = game
+                self.replay_games.move_to_end(replay_id)
+        return game
 
     def screen(self):
         """The terminal app's screens for the OpenTUI front end, started on its first request."""
@@ -158,7 +338,8 @@ class Web:
         except ValueError:
             day = app.default_day()
         games = app.get_games(day, league)
-        with self.lock: self.games.update({(league, game.id): game for game in games})
+        for game in games:
+            self._remember_game(league, game)
         return [{'id': game.id, 'title': game.title, 'state': game.state,
                  'start': game.start.isoformat(), 'tv': ', '.join(game.broadcasts)} for game in games]
 
@@ -175,15 +356,11 @@ class Web:
                 raw_items.extend(items)
         grouped = replays.games(raw_items, league)
         out = []
-        with self.lock:
-            for game in grouped:
-                rid = hashlib.sha256(json.dumps(game.identity).encode()).hexdigest()[:16]
-                self.replay_games[rid] = game
-                self.replay_games.move_to_end(rid)
-                while len(self.replay_games) > 250:
-                    self.replay_games.popitem(last=False)
-                out.append({'id': rid, 'title': game.title, 'day': replays.day_heading(game.date),
-                            'count': len(replays.listings_of(game))})
+        for game in grouped:
+            rid = hashlib.sha256(json.dumps(game.identity).encode()).hexdigest()[:16]
+            self._remember_replay(rid, game)
+            out.append({'id': rid, 'title': game.title, 'day': replays.day_heading(game.date),
+                        'count': len(replays.listings_of(game))})
         return out
 
     def search(self, query_text):
@@ -209,8 +386,8 @@ class Web:
         target_leagues = list(plan.leagues) or ['nba', 'nfl', 'nhl']
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(target_leagues)) as pool:
             for lg, games in pool.map(fetch_league, target_leagues):
-                with self.lock:
-                    self.games.update({(lg, g.id): g for g in games})
+                for g in games:
+                    self._remember_game(lg, g)
                 for g in games:
                     hay = f'{g.title} {" ".join(g.broadcasts)}'.lower()
                     if all(w in hay for w in words) or any(t.full.lower() in hay or t.nickname.lower() in hay for t in plan.teams):
@@ -262,7 +439,7 @@ class Web:
                      for source in channel.sources]
         elif name.startswith('r:'):
             live = False
-            with self.lock: game = self.replay_games.get(query['replay'])
+            game = self._lookup_replay(query['replay'])
             if game is None: raise KeyError('unknown replay; reload the replay list')
             feeds, error = [], None
             for item in replays.listings_of(game):
@@ -279,7 +456,7 @@ class Web:
             if error is not None and not feeds:
                 raise error
         else:
-            with self.lock: game = self.games.get((query['league'], query['game']))
+            game = self._lookup_game(query['league'], query['game'])
             if game is None: raise KeyError('unknown game; reload the schedule')
             feeds, _ = app.fetch_feeds(game, dict(self.config))
             feeds = [feed for feed in feeds if feed.kind != 'web']
@@ -288,10 +465,15 @@ class Web:
             self.listings[name] = found
             if len(self.listings) > 40: self.listings.pop(next(iter(self.listings)))
         if live:
+            waiting = []
             for index, feed in enumerate(feeds[:80]):
                 if feed.kind in ('sf', 'direct', 'candidate'):
                     found.checks[index] = ('checking', None, None)
-                    self.checks.submit(self.check, found, index)
+                    job = self.checks.submit(self.check, found, index)
+                    if self.stateless:
+                        waiting.append(job)
+            if waiting:
+                concurrent.futures.wait(waiting, timeout=3)
         return found
 
     def check(self, found, index):
@@ -309,11 +491,14 @@ class Web:
         found = self.listing(query)
         index = int(query['i'])
         feed = found.feeds[index]
-        backups = self.backups(found, index) if (found.live and query.get('backup') != '0') else []
+        use_backup = found.live and query.get('backup') != '0' and not self.stateless
+        backups = self.backups(found, index) if use_backup else []
         pool = concurrent.futures.ThreadPoolExecutor(len(backups)) if backups else None
         pending = [(pool.submit(self.player.resolve_feed, found.feeds[i]), found.feeds[i]) for i in backups] if pool else []
         try:
             url, headers = self.player.resolve_feed(feed)
+            if self.stateless and not providers.public_url(url, any_port=True, require_dns=True):
+                raise RuntimeError('This source stays on the computer that runs Sports CLI.')
             if pending:
                 primary_height = found.checks.get(index, (None, None, None))[1] or app.listed_height(feed)
                 backup_heights = {id(found.feeds[i]): found.checks.get(i, (None, None, None))[1] for i in backups}
@@ -390,20 +575,30 @@ class Web:
         if not self._local_target(url, allow_local=allow_local):
             if not providers.public_url(url, any_port=True, require_dns=True):
                 raise ValueError('non-public proxy target rejected')
+        if getattr(self, 'stateless', False):
+            exp = int(time.time()) + TICKET_SECONDS
+            ticket = seal_proxy(url, dict(headers or {}), self.proxy_secret, exp)
+            return f'{getattr(self, "base_path", None) or ("/" + self.token + "/")}p/{ticket}{suffix}'
         key = hashlib.sha256(json.dumps([url, headers], sort_keys=True).encode()).hexdigest()[:32]
         with self.lock:
             self.proxied[key] = (url, dict(headers))
             self.proxied.move_to_end(key)
             while len(self.proxied) > PROXY_LIMIT:
                 self.proxied.popitem(last=False)
-        return f'/{self.token}/p/{key}{suffix}'
+        return f'{getattr(self, "base_path", None) or ("/" + self.token + "/")}p/{key}{suffix}'
 
     def proxy(self, key):
-        with self.lock:
-            target = self.proxied.get(key)
-            if not target: raise KeyError('stream expired; choose the source again')
-            self.proxied.move_to_end(key)
-        url, headers = target
+        if getattr(self, 'stateless', False):
+            try:
+                url, headers = open_proxy(key, self.proxy_secret, time.time())
+            except ValueError:
+                raise KeyError('stream expired; choose the source again')
+        else:
+            with self.lock:
+                target = self.proxied.get(key)
+                if not target: raise KeyError('stream expired; choose the source again')
+                self.proxied.move_to_end(key)
+            url, headers = target
         local = self._local_relay(url)
         if local is not None:
             data, kind = local.get(url[len(local.base):])
@@ -464,25 +659,78 @@ LOGIN = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name
 <meta name="robots" content="noindex"><title>Sign in</title>
 <style>body{font:16px system-ui,sans-serif;background:#111;color:#eee;display:grid;place-items:center;min-height:100vh;margin:0}
 form{display:grid;gap:12px;width:min(320px,86vw)}input,button{font:inherit;padding:12px;border-radius:8px;border:1px solid #444;background:#222;color:#eee}
-button{background:#2a6df4;border:0}.err{color:#ff8080;margin:0}</style></head><body>
+button{background:#2a6df4;border:0}.err{color:#ff8080;margin:0}
+input:focus,button:focus{outline:3px solid #4aa3ff;outline-offset:2px}
+@media (min-width:1200px){body{font-size:22px}form{width:min(480px,70vw)}input,button{padding:16px}}</style></head><body>
 <form method="post" action="/login"><h1>Sports</h1>__NOTE__
 <input type="password" name="password" placeholder="Password" autocomplete="current-password" autofocus required maxlength="256">
-<input type="hidden" name="csrf" value="__CSRF__"><button>Sign in</button></form></body></html>"""
+<input type="hidden" name="csrf" value="__CSRF__"><button>Sign in</button></form>
+<script>
+addEventListener('keydown', event => {
+  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+  const items = [...document.querySelectorAll('input, button')];
+  const index = items.indexOf(document.activeElement);
+  const next = event.key === 'ArrowDown' ? Math.min(items.length - 1, index + 1) : Math.max(0, index - 1);
+  (items[index < 0 ? 0 : next] || items[0]).focus();
+  event.preventDefault();
+});
+</script></body></html>"""
 
 LOGOUT = """<form method="post" action="/logout" class="logout-form">
 <input type="hidden" name="csrf" value="__CSRF__"><button class="tab">Sign out</button></form>"""
 
 
-def start(config, host='0.0.0.0', port=PORT):
-    """The phone page's server, bound but not yet serving, with its Web and its links. Raises OSError."""
+class _NoTimeout:
+    def settimeout(self, _value):
+        pass
+
+
+class _WsgiHeaders:
+    def __init__(self, environ):
+        self._values = {}
+        for key, value in environ.items():
+            if key.startswith('HTTP_') and key not in ('HTTP_CONTENT_TYPE', 'HTTP_CONTENT_LENGTH'):
+                self._add(key[5:].replace('_', '-'), value)
+        if environ.get('CONTENT_TYPE'):
+            self._add('Content-Type', environ['CONTENT_TYPE'])
+        if environ.get('CONTENT_LENGTH'):
+            self._add('Content-Length', environ['CONTENT_LENGTH'])
+
+    def _add(self, name, value):
+        self._values.setdefault(name.lower(), []).append(value)
+
+    def get(self, name, default=None):
+        found = self._values.get(name.lower())
+        return found[0] if found else default
+
+    def get_all(self, name):
+        return list(self._values.get(name.lower(), []))
+
+    def __contains__(self, name):
+        return name.lower() in self._values
+
+
+def start(config, host='0.0.0.0', port=PORT, *, behind_proxy=False, stateless=False,
+          proxy_secret='', directory=None, bind=True, signed_sessions=False,
+          public_host=False, store=None):
+    """The web page's server, bound but not yet serving, with its Web and its links. Raises OSError.
+
+    bind=False returns a WSGI callable instead of a listening socket, for a function host.
+    public_host serves the page at / with no login.
+    """
+    if (stateless or signed_sessions) and len(proxy_secret) < 16:
+        raise OSError('SPORTS_WEB_SECRET is required')
     token = config.get('web_token')
     if not token:
         token = config['web_token'] = secrets.token_urlsafe(12)
-        app.save_config(config)
-    web = Web(config, token)
-    auth = webauth.Auth(app.CONFIG.parent)
+        if not public_host:
+            app.save_config(config)
+    web = Web(config, token, stateless=stateless, proxy_secret=proxy_secret,
+              store=store, public_host=public_host)
+    auth = webauth.Auth(directory or app.CONFIG.parent)
+    gated = auth.enabled and not public_host
     loopback_only = webauth.is_loopback(host)
-    if auth.enabled and not loopback_only:
+    if gated and not loopback_only and not behind_proxy:
         web.close()
         raise OSError('a password is set, so the page must stay on this computer behind an HTTPS tunnel: use --web-host 127.0.0.1')
 
@@ -495,12 +743,18 @@ def start(config, host='0.0.0.0', port=PORT):
 
         def secure_transport(self):
             """Password mode only talks to a local tunnel that says the browser used https."""
-            return loopback_only and self.trusted_proxy() and self.headers.get('X-Forwarded-Proto') == 'https'
+            return password_transport_ok(self.client_address[0], self.headers.get('X-Forwarded-Proto'), behind_proxy, loopback_only)
 
         def trusted_proxy(self):
             return webauth.is_loopback(self.client_address[0])
 
         def client_id(self):
+            if behind_proxy:
+                real = self.headers.get('X-Real-Ip', '').strip()
+                try:
+                    return str(ipaddress.ip_address(real))
+                except ValueError:
+                    pass
             forwarded = self.headers.get('CF-Connecting-IP', '').strip()
             if self.trusted_proxy() and forwarded:
                 try: return str(ipaddress.ip_address(forwarded))
@@ -536,6 +790,11 @@ def start(config, host='0.0.0.0', port=PORT):
         def authenticate(self):
             """True when the request carries a live session; otherwise sends the login page or a redirect."""
             session = self.cookies().get(webauth.SESSION_COOKIE, '')
+            if signed_sessions:
+                if not hosted_session_ok(session, proxy_secret, auth.generation, time.time()):
+                    return False
+                self.session = session
+                return True
             valid, renewed = auth.check_session(session)
             if not valid: return False
             if renewed: self.extra.append(self.cookie(webauth.SESSION_COOKIE, session, webauth.SESSION_SECONDS))
@@ -546,7 +805,17 @@ def start(config, host='0.0.0.0', port=PORT):
             lengths = self.headers.get_all('Content-Length') or ['']
             text = lengths[0]
             length = int(text) if len(lengths) == 1 and text.isascii() and text.isdigit() and len(text) < 8 else -1
-            if not 0 <= length <= 4096 or 'Transfer-Encoding' in self.headers:
+            framed = getattr(self, '_framed', False)
+            if 'Transfer-Encoding' in self.headers and not framed:
+                self.close_connection = True
+                self.reply(400, b'Bad request', 'text/plain'); return None
+            if length < 0 and framed:
+                try: body = self.rfile.read(4097)
+                except OSError: body = b''
+                if len(body) > 4096:
+                    self.reply(413, b'Bad request', 'text/plain'); return None
+                return dict(urllib.parse.parse_qsl(body.decode('utf-8', 'replace'), keep_blank_values=True))
+            if not 0 <= length <= 4096:
                 self.close_connection = True
                 self.reply(413 if length > 4096 else 400, b'Bad request', 'text/plain'); return None
             self.connection.settimeout(10)
@@ -590,30 +859,36 @@ def start(config, host='0.0.0.0', port=PORT):
                 path, bad_target = parts.path, False
             except ValueError:
                 parts, path, bad_target = None, '', True
-            if auth.enabled and not self.secure_transport():
+            if gated and not self.secure_transport():
                 self.close_connection = True
                 return self.reply(400, b'Open this page through its https link.', 'text/plain')
             if bad_target:
                 self.close_connection = True
                 if method == 'POST': return self.reply(404, b'Not found', 'text/plain')
                 return self.reply(400, b'Bad request', 'text/plain')
-            if not auth.enabled and method == 'POST':
+            if method == 'POST' and public_host:
+                if not csrf_ok(self.headers):
+                    self.close_connection = True
+                    return self.reply(403, b'Forbidden', 'text/plain')
                 self.close_connection = True
                 return self.reply(404, b'Not found', 'text/plain')
-            access = route_access(method, path, token)
-            if not auth.enabled and path in ('/', '/login', '/logout'):
+            if not gated and method == 'POST':
+                self.close_connection = True
+                return self.reply(404, b'Not found', 'text/plain')
+            access = route_access(method, path, token, public_host=public_host)
+            if not gated and not public_host and path in ('/', '/login', '/logout'):
                 access = None
-            if auth.enabled and method == 'POST':
+            if gated and method == 'POST':
                 if access is None or not self.same_origin():
                     self.close_connection = True
                     denied = access is not None
                     return self.reply(403 if denied else 404, b'Forbidden' if denied else b'Not found', 'text/plain')
-            if auth.enabled and access == SESSION and not self.authenticate():
+            if gated and access == SESSION and not self.authenticate():
                 if method == 'GET': return self.redirect('/login')
                 self.close_connection = True
                 return self.reply(403, b'Forbidden', 'text/plain')
             if access is None:
-                if auth.enabled and method == 'GET' and not self.authenticate():
+                if gated and method == 'GET' and not self.authenticate():
                     return self.redirect('/login')
                 if method not in ('GET', 'POST'):
                     return self.send_error(501, "Unsupported method (%r)" % method)
@@ -631,6 +906,8 @@ def start(config, host='0.0.0.0', port=PORT):
                 return self.login_page(429, 'Too many attempts. Try again later.', detail)
             if verdict == 'bad':
                 return self.login_page(401, 'That password is not right.')
+            if signed_sessions:
+                detail = sign_hosted_session(auth.generation, proxy_secret, time.time())
             self.extra.append(self.cookie(webauth.SESSION_COOKIE, detail, webauth.SESSION_SECONDS))
             self.extra.append(self.cookie(webauth.CSRF_COOKIE, '', 0))
             self.redirect(f'/{token}/')
@@ -662,7 +939,7 @@ def start(config, host='0.0.0.0', port=PORT):
             if encoding: self.send_header('Content-Encoding', encoding)
             self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Length', str(len(body)))
             self.send_header('X-Content-Type-Options', 'nosniff'); self.send_header('Referrer-Policy', 'same-origin')
-            if auth.enabled: self.send_header('X-Frame-Options', 'DENY')
+            if gated: self.send_header('X-Frame-Options', 'DENY')
             for header in self.extra:
                 name, _, value = header.partition(': ') if header.startswith('Retry-After') else ('Set-Cookie', '', header)
                 self.send_header(name, value)
@@ -670,7 +947,8 @@ def start(config, host='0.0.0.0', port=PORT):
             self.end_headers(); self.wfile.write(body)
 
         def serve(self, method, parts):
-            path, prefix = parts.path, f'/{token}/'
+            path = parts.path
+            prefix = '/' if public_host and not path.startswith(f'/{token}/') and path != f'/{token}' else f'/{token}/'
             if method == 'POST' and path == '/logout':
                 return self.serve_logout()
             if method == 'POST' and path == '/login':
@@ -679,6 +957,16 @@ def start(config, host='0.0.0.0', port=PORT):
                 return self.reply(404, b'Not found', 'text/plain')
             if path == '/favicon.ico':
                 return self.reply(204, b'', 'image/x-icon')
+            if public_host and path in ('/', '/login', f'/{token}', f'/{token}/'):
+                if path in ('/', f'/{token}/') and not parts.query:
+                    return self.serve_app(parts, '/' if path == '/' else f'/{token}/')
+                location = '/' + ('?' + parts.query if parts.query else '')
+                self.send_response(308)
+                self.send_header('Location', location)
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
             if path in ('/', '/login'):
                 return self.redirect(prefix) if self.authenticate() else self.login_page()
             if path == f'/{token}':
@@ -698,7 +986,7 @@ def start(config, host='0.0.0.0', port=PORT):
             try:
                 if path in ('', 'index.html'):
                     page = PAGE
-                    logout = LOGOUT.replace('__CSRF__', auth.csrf_for(self.session)) if auth.enabled else ''
+                    logout = LOGOUT.replace('__CSRF__', auth.csrf_for(self.session)) if gated else ''
                     page = page.replace('<!--LOGOUT-->', logout)
                     return self.reply(200, page.encode(), 'text/html; charset=utf-8', compress=True)
                 if path == 'manifest.json': return self.reply(200, MANIFEST.encode(), 'application/manifest+json')
@@ -714,15 +1002,87 @@ def start(config, host='0.0.0.0', port=PORT):
                 try: self.reply(502, json.dumps({'error': str(exc) or type(exc).__name__}).encode(), 'application/json')
                 except (BrokenPipeError, ConnectionResetError): pass
 
+    class Request(Handler):
+        def __init__(self, environ):
+            self.client_address = (environ.get('REMOTE_ADDR') or '0.0.0.0', 0)
+            self.headers = _WsgiHeaders(environ)
+            if behind_proxy and environ.get('wsgi.url_scheme') == 'https' and not self.headers.get('X-Forwarded-Proto'):
+                self.headers._add('X-Forwarded-Proto', 'https')
+            self.command = environ.get('REQUEST_METHOD', 'GET')
+            query = environ.get('QUERY_STRING', '')
+            path = environ.get('PATH_INFO') or '/'
+            self.path = path + (('?' + query) if query else '')
+            self.rfile = environ['wsgi.input']
+            self.wfile = self
+            self.connection = _NoTimeout()
+            self.close_connection = False
+            self._framed = True
+            self.extra = []
+            self.request_version = 'HTTP/1.1'
+            self._status, self._reason, self._sent, self._body = 500, 'Internal Server Error', [], []
+
+        def write(self, data):
+            self._body.append(data)
+
+        def send_response(self, code, message=None):
+            self._status = int(code)
+            try:
+                self._reason = message or HTTPStatus(self._status).phrase
+            except ValueError:
+                self._reason = message or 'Error'
+
+        def send_header(self, name, value):
+            self._sent.append((str(name), str(value)))
+
+        def end_headers(self):
+            pass
+
+        def send_error(self, code, message=None):
+            self.reply(int(code), (message or 'Error').encode(), 'text/plain')
+
+        def log_message(self, *args):
+            pass
+
+    def wsgi(environ, start_response):
+        request = Request(environ)
+        try:
+            request.dispatch()
+        except Exception:
+            if not request._sent:
+                request.reply(500, b'Error', 'text/plain')
+        hop = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailers', 'transfer-encoding', 'upgrade'}
+        headers = [(name, value) for name, value in request._sent if name.lower() not in hop]
+        start_response(f'{request._status} {request._reason}', headers)
+        return [b''.join(request._body)]
+
+    if not bind:
+        return wsgi, web, []
     try: server = relay._Server((host, port), Handler)
     except OSError:
         web.close(); raise
-    if auth.enabled and not webauth.is_loopback(server.server_address[0]):
+    if gated and not behind_proxy and not webauth.is_loopback(server.server_address[0]):
         server.server_close(); web.close()
         raise OSError('a password is set, but the page would listen beyond this computer: use --web-host 127.0.0.1')
     server.daemon_threads = True
     port = server.server_address[1]
     return server, web, [f'http://{address}:{port}/{token}/' for address in addresses()]
+
+
+def hosted_wsgi():
+    """The public web page as one WSGI callable. No login. Secret for tickets is generated and stored."""
+    token = os.environ.get('SPORTS_WEB_TOKEN', '').strip()
+    if TOKEN_TEXT.fullmatch(token or '') is None:
+        token = 'live'
+    secret = os.environ.get('SPORTS_WEB_SECRET', '').strip()
+    if len(secret) < 16:
+        secret = hosteddb.proxy_secret()
+    directory = tempfile.mkdtemp(prefix='sports-web-')
+    wsgi, web, _links = start(
+        {'web_token': token}, host='0.0.0.0', behind_proxy=True, stateless=True,
+        proxy_secret=secret, directory=directory, bind=False, signed_sessions=False,
+        public_host=True, store=hosteddb.Store())
+    wsgi.web = web
+    return wsgi
 
 
 def addresses():
@@ -793,17 +1153,30 @@ input{width:100%;font:inherit;color:#e8ecf0;background:#15191e;border:1px solid 
 video{width:100%;background:#000;border-radius:12px;aspect-ratio:16/9;display:block;margin-bottom:8px}
 #status{color:#a1aab4;font-size:14px;margin:6px 0 10px;min-height:1em}
 .muted{color:#a1aab4}
+a:focus,button:focus,input:focus,video:focus{outline:3px solid #4aa3ff;outline-offset:2px}
+a>button{pointer-events:none}
+.row,.tab,button,input,video{scroll-margin:72px}
 @media (min-width:800px) and (min-height:480px){
   body{font-size:20px}
   .hdr,main{max-width:1200px}
   header h1{font-size:24px}
   button,.tab,.row{padding:12px 16px}
   button,.tab,.row .s{font-size:16px}
+  #games,#ch,#rep{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  #games>p,#ch>p,#rep>p{grid-column:1 / -1}
+}
+@media (min-width:1200px){
+  body{font-size:22px;padding-top:24px}
+  .hdr,main{max-width:1440px;padding-left:32px;padding-right:32px}
+  header h1{font-size:28px}
+  button,.tab{padding:12px 18px}
+  .row{padding:18px 20px}
+  video{border-radius:16px}
 }
 </style></head><body>
 <header><div class="hdr"><button id="back" onclick="history.back()">&larr;</button><h1 id="title">Sports</h1>
 <a class="tab" id="tab-sports" href="#/">Sports</a><a class="tab" id="tab-tv" href="#/tv">TV</a><a class="tab" id="tab-replays" href="#/replays">Replays</a><a class="tab" id="tab-search" href="#/search">Search</a><!--LOGOUT--></div></header>
-<main><div id="player-wrap"><video id="video" controls playsinline autoplay></video><div class="bar"><button id="jump-live" onclick="jumpLive()">Jump to live</button></div></div><div id="status" role="status">If this message stays here, this browser could not start Sports CLI. Try reloading or using another browser.</div><div id="view"></div></main>
+<main><div id="player-wrap"><video id="video" controls playsinline autoplay tabindex="0"></video><div class="bar"><button id="jump-live" onclick="jumpLive()">Jump to live</button></div></div><div id="status" role="status">If this message stays here, this browser could not start Sports CLI. Try reloading or using another browser.</div><div id="view"></div></main>
 <script>
 const view = document.getElementById('view'), statusLine = document.getElementById('status'), video = document.getElementById('video'), playerWrap = document.getElementById('player-wrap'), jumpLiveBtn = document.getElementById('jump-live');
 let hls = null, timer = null, channels = null, replayLeagues = null, showFailed = false, sideFilter = 'all', route = 0;
@@ -869,7 +1242,7 @@ function say(text) { statusLine.textContent = text || ''; }
 function requestPlayback(session) {
   const started = video.play();
   if (started && started.catch) started.catch(error => {
-    if (playback === session && error.name === 'NotAllowedError') say('Tap play to continue.');
+    if (playback === session && error.name === 'NotAllowedError') say('Press play to start.');
   });
 }
 function jumpLive() {
@@ -1110,6 +1483,56 @@ function go() {
   if (parts[0] === 'replay') return sources('replay=' + parts[1], decodeURIComponent(parts[2] || 'Replay'), 'replays', false);
   return sports();
 }
+function skipNestedButtons() {
+  if (!view.querySelectorAll) return;
+  for (const button of view.querySelectorAll('a > button')) button.tabIndex = -1;
+}
+if (typeof MutationObserver === 'function') {
+  new MutationObserver(skipNestedButtons).observe(view, {childList: true, subtree: true});
+}
+function focusables() {
+  return [...document.querySelectorAll('header a, header button, main a, main button, main input, video')]
+    .filter(el => el.tabIndex !== -1 && (el.offsetWidth || el.offsetHeight || el === document.activeElement));
+}
+function moveFocus(key) {
+  const items = focusables();
+  if (!items.length) return;
+  const current = document.activeElement;
+  if (!items.includes(current)) { items[0].focus(); return; }
+  const box = current.getBoundingClientRect();
+  const cx = box.left + box.width / 2, cy = box.top + box.height / 2;
+  let best = null, bestScore = Infinity;
+  for (const el of items) {
+    if (el === current) continue;
+    const rect = el.getBoundingClientRect();
+    const dx = rect.left + rect.width / 2 - cx, dy = rect.top + rect.height / 2 - cy;
+    if (key === 'ArrowUp' && dy >= -4) continue;
+    if (key === 'ArrowDown' && dy <= 4) continue;
+    if (key === 'ArrowLeft' && dx >= -4) continue;
+    if (key === 'ArrowRight' && dx <= 4) continue;
+    const primary = key === 'ArrowLeft' || key === 'ArrowRight' ? Math.abs(dx) : Math.abs(dy);
+    const secondary = key === 'ArrowLeft' || key === 'ArrowRight' ? Math.abs(dy) : Math.abs(dx);
+    const score = primary + secondary * 2;
+    if (score < bestScore) { bestScore = score; best = el; }
+  }
+  if (!best) return;
+  best.focus();
+  best.scrollIntoView({block: 'nearest', inline: 'nearest'});
+}
+addEventListener('keydown', event => {
+  const back = event.key === 'Escape' || event.key === 'GoBack' || event.keyCode === 461 || event.keyCode === 10009;
+  if (back) {
+    const button = document.getElementById('back');
+    if (button && button.style.display !== 'none') { event.preventDefault(); history.back(); }
+    return;
+  }
+  if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown' && event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+  const typing = event.target.tagName === 'INPUT' || event.target.tagName === 'TEXTAREA';
+  if (typing && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) return;
+  if (event.target === video && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) return;
+  event.preventDefault();
+  moveFocus(event.key);
+});
 function renderRoute() {
   Promise.resolve().then(go).catch(() => say('Sports CLI could not open this page. Try reloading or choosing another tab.'));
 }

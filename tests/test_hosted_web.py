@@ -1,0 +1,257 @@
+"""Hosted public web page: no login, sealed playback tickets, shared game and replay state."""
+import io
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+import wsgiref.simple_server
+from unittest import mock
+
+from sportscli import app, hosteddb, replays, web, wsgi
+
+
+SECRET = 'hosted-test-secret'
+TOKEN = 'hostedtok'
+
+
+def dns(host, port, *args, **kwargs):
+    if host.lower().rstrip('.') != 'cdn.example':
+        raise OSError(host)
+    import socket
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', port or 0))]
+
+
+def call(handler, method, path, headers=None, body=b'', scheme='https'):
+    path, _, query = path.partition('?')
+    environ = {
+        'REQUEST_METHOD': method,
+        'PATH_INFO': path or '/',
+        'QUERY_STRING': query,
+        'SERVER_NAME': 'sports.example',
+        'SERVER_PORT': '443',
+        'SERVER_PROTOCOL': 'HTTP/1.1',
+        'wsgi.version': (1, 0),
+        'wsgi.url_scheme': scheme,
+        'wsgi.input': io.BytesIO(body),
+        'wsgi.errors': io.StringIO(),
+        'wsgi.multithread': False,
+        'wsgi.multiprocess': False,
+        'wsgi.run_once': False,
+        'REMOTE_ADDR': '203.0.113.9',
+        'CONTENT_LENGTH': str(len(body)),
+    }
+    for name, value in (headers or {}).items():
+        key = 'HTTP_' + name.upper().replace('-', '_')
+        if name.lower() == 'content-type':
+            environ['CONTENT_TYPE'] = value
+        else:
+            environ[key] = value
+    captured = {}
+
+    def start_response(status, response_headers, exc_info=None):
+        captured['status'] = status
+        captured['headers'] = response_headers
+
+    chunks = handler(environ, start_response)
+    return int(captured['status'].split()[0]), captured['headers'], b''.join(chunks)
+
+
+class PageLayoutTests(unittest.TestCase):
+    def test_phone_column_stays_and_wide_screens_get_remote_keys(self):
+        self.assertIn('max-width:820px', web.PAGE)
+        self.assertIn('@media (min-width:800px)', web.PAGE)
+        self.assertIn('@media (min-width:1200px)', web.PAGE)
+        self.assertIn('ArrowDown', web.PAGE)
+        self.assertIn('keyCode === 461', web.PAGE)
+        self.assertIn('keyCode === 10009', web.PAGE)
+        self.assertIn('Press play to start.', web.PAGE)
+        self.assertIn('margin:0 0 8px', web.PAGE)
+        self.assertIn('outline:3px solid', web.PAGE)
+
+
+class TicketTests(unittest.TestCase):
+    def test_ticket_round_trip_hides_the_upstream_url(self):
+        server = web.Web.__new__(web.Web)
+        server.token = 'secret'
+        server.stateless = True
+        server.proxy_secret = SECRET
+        server.base_path = '/secret/'
+        url = 'https://cdn.example/live/seg.ts?user=hidden'
+        headers = {'Referer': 'https://player.example/watch'}
+        downloaded = b'#EXTM3U\n#EXTINF:6,\nseg1.ts\n'
+        with mock.patch.object(__import__('socket', fromlist=['getaddrinfo']), 'getaddrinfo', side_effect=dns), \
+             mock.patch.object(web.relay, '_download', return_value=downloaded):
+            import socket
+            with mock.patch.object(socket, 'getaddrinfo', side_effect=dns):
+                path = server.register(url, headers, '.m3u8')
+                self.assertNotIn('cdn.example', path)
+                self.assertNotIn('hidden', path)
+                self.assertNotIn(SECRET, path)
+                key = path.rsplit('/', 1)[-1].split('.')[0]
+                body, kind = server.proxy(key)
+        self.assertEqual(kind, 'application/vnd.apple.mpegurl')
+        self.assertNotIn(b'cdn.example', body)
+        self.assertNotIn(b'hidden', body)
+        self.assertIn(b'/secret/p/', body)
+        self.assertTrue(body.strip().endswith(b'.ts'))
+
+    def test_tampered_and_expired_tickets_fail(self):
+        url, headers = 'https://cdn.example/a.ts', {'Referer': 'https://player.example/'}
+        ticket = web.seal_proxy(url, headers, SECRET, int(time.time()) + 60)
+        opened, saved = web.open_proxy(ticket, SECRET, time.time())
+        self.assertEqual(opened, url)
+        self.assertEqual(saved, headers)
+        flipped = ('A' if ticket[0] != 'A' else 'B') + ticket[1:]
+        with self.assertRaises(ValueError):
+            web.open_proxy(flipped, SECRET, time.time())
+        expired = web.seal_proxy(url, headers, SECRET, int(time.time()) - 5)
+        with self.assertRaises(ValueError):
+            web.open_proxy(expired, SECRET, time.time())
+
+    def test_stateless_playback_refuses_a_local_relay_url(self):
+        page = web.Web({}, 'tok', stateless=True, proxy_secret=SECRET)
+        self.addCleanup(page.close)
+        feed = app.Feed('A', 'Main', url='https://cdn.example/live.m3u8', kind='direct')
+        page.listings['g:nba:1'] = web.Listing([feed], live=True)
+        with mock.patch.object(page.player, 'resolve_feed', return_value=('http://127.0.0.1:9/relay.m3u8', {})), \
+             mock.patch.object(page.player, 'merge_backup') as merge:
+            with self.assertRaises(RuntimeError):
+                page.play({'league': 'nba', 'game': '1', 'i': '0'})
+        merge.assert_not_called()
+
+
+class PublicHostTests(unittest.TestCase):
+    def setUp(self):
+        hosteddb._MEMORY['games'] = {}
+        hosteddb._MEMORY['replays'] = {}
+        hosteddb._MEMORY['meta'] = {}
+        self.store = hosteddb.Store()
+        self.wsgi, self.page, _links = web.start(
+            {'web_token': TOKEN}, host='127.0.0.1', port=0, directory=tempfile.mkdtemp(),
+            behind_proxy=True, stateless=True, proxy_secret=SECRET, bind=False,
+            public_host=True, store=self.store)
+        self.addCleanup(self.page.close)
+
+    def https(self, extra=None):
+        headers = {'Host': 'sports.example', 'X-Forwarded-Proto': 'https'}
+        if extra:
+            headers.update(extra)
+        return headers
+
+    def test_root_serves_the_page_with_no_login(self):
+        status, _headers, body = call(self.wsgi, 'GET', '/', self.https())
+        self.assertEqual(status, 200)
+        self.assertIn(b'Sports CLI', body)
+        self.assertNotIn(b'Sign in', body)
+        self.assertNotIn(b'Sign out', body)
+        self.assertNotIn(b'password', body.lower())
+
+    def test_leagues_are_public(self):
+        status, _headers, body = call(self.wsgi, 'GET', '/api/leagues', self.https())
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)[0]['id'], 'nba')
+
+    def test_token_path_still_works(self):
+        status, _headers, body = call(self.wsgi, 'GET', f'/{TOKEN}/api/leagues', self.https())
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)[0]['id'], 'nba')
+
+    def test_post_without_csrf_is_forbidden(self):
+        status, _headers, body = call(self.wsgi, 'POST', '/api/play', self.https({
+            'Origin': 'https://evil.example',
+            'Sec-Fetch-Site': 'cross-site',
+        }), b'x=1')
+        self.assertEqual(status, 403)
+        self.assertNotIn(b'nba', body)
+
+    def test_same_origin_post_is_not_a_login(self):
+        status, _headers, body = call(self.wsgi, 'POST', '/login', self.https({
+            'Sec-Fetch-Site': 'same-origin',
+            'Content-Type': 'application/x-www-form-urlencoded',
+        }), b'password=nope')
+        self.assertEqual(status, 404)
+
+    def test_second_instance_sees_games_from_the_store(self):
+        start = __import__('datetime').datetime.now(__import__('datetime').timezone.utc)
+        game = app.Game('g1', 'A vs B', start, 'A', 'B', 'A', 'B', ['ESPN'], 'nba')
+        self.page._remember_game('nba', game)
+        other, other_page, _links = web.start(
+            {'web_token': TOKEN}, host='127.0.0.1', port=0, directory=tempfile.mkdtemp(),
+            behind_proxy=True, stateless=True, proxy_secret=SECRET, bind=False,
+            public_host=True, store=hosteddb.Store())
+        self.addCleanup(other_page.close)
+        found = other_page._lookup_game('nba', 'g1')
+        self.assertIsNotNone(found)
+        self.assertEqual(found.title, 'A vs B')
+
+    def test_second_instance_sees_replays_from_the_store(self):
+        replay = replays.ReplayGame(('nba', 'https://ex/r'), 'nba', 'A vs B', None,
+                                    (replays.Replay('Site', 'A vs B', 'https://ex/r'),))
+        self.page._remember_replay('rid1', replay)
+        other, other_page, _links = web.start(
+            {'web_token': TOKEN}, host='127.0.0.1', port=0, directory=tempfile.mkdtemp(),
+            behind_proxy=True, stateless=True, proxy_secret=SECRET, bind=False,
+            public_host=True, store=hosteddb.Store())
+        self.addCleanup(other_page.close)
+        found = other_page._lookup_replay('rid1')
+        self.assertIsNotNone(found)
+        self.assertEqual(found.title, 'A vs B')
+
+
+class CsrfTests(unittest.TestCase):
+    def test_sec_fetch_site_same_origin_passes(self):
+        self.assertTrue(web.csrf_ok({'Sec-Fetch-Site': 'same-origin'}))
+        self.assertTrue(web.csrf_ok({'Sec-Fetch-Site': 'none'}))
+        self.assertFalse(web.csrf_ok({'Sec-Fetch-Site': 'cross-site'}))
+        self.assertFalse(web.csrf_ok({'Origin': 'null'}))
+        self.assertFalse(web.csrf_ok({}))
+        self.assertTrue(web.csrf_ok({'Origin': 'https://sports.example'}))
+
+
+class WsgiEntryTests(unittest.TestCase):
+    def test_configured_entry_serves_without_a_password(self):
+        wsgi._app = None
+        env = {'SPORTS_WEB_TOKEN': TOKEN, 'SPORTS_WEB_SECRET': SECRET}
+        with mock.patch.dict(os.environ, env, clear=False):
+            wsgi._app = None
+            status, _headers, body = call(wsgi.app, 'GET', '/', {
+                'Host': 'sports.example', 'X-Forwarded-Proto': 'https',
+            })
+        self.assertEqual(status, 200)
+        self.assertIn(b'Sports CLI', body)
+        self.assertNotIn(b'Sign in', body)
+        self.assertNotIn(SECRET.encode(), body)
+        wsgi._app.web.close()
+        wsgi._app = None
+
+    def test_wsgiref_serves_the_page_and_a_league_route(self):
+        handler, page, _links = web.start(
+            {'web_token': TOKEN}, host='127.0.0.1', directory=tempfile.mkdtemp(),
+            behind_proxy=True, stateless=True, proxy_secret=SECRET, bind=False,
+            public_host=True, store=hosteddb.Store())
+        self.addCleanup(page.close)
+        httpd = wsgiref.simple_server.make_server('127.0.0.1', 0, handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.shutdown)
+        port = httpd.server_address[1]
+        import http.client
+        connection = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+        connection.request('GET', '/', headers={'Host': 'sports.example', 'X-Forwarded-Proto': 'https'})
+        response = connection.getresponse()
+        page_body = response.read()
+        self.assertEqual(response.status, 200)
+        self.assertIn(b'Sports CLI', page_body)
+        connection.request(
+            'GET', '/api/leagues',
+            headers={'Host': 'sports.example', 'X-Forwarded-Proto': 'https'})
+        leagues = connection.getresponse()
+        payload = leagues.read()
+        connection.close()
+        self.assertEqual(leagues.status, 200)
+        self.assertEqual(json.loads(payload)[0]['id'], 'nba')
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -108,13 +108,13 @@ When using mpv, close its window or press `q` in mpv to return to the picker. II
 
 ## Watch on your phone
 
-Turn on **Watch on your phone** in Settings (`,`), or run `sports --web` (or `./sports-cli --web`) without the app. Either serves a phone-friendly page from this computer: live games with their checked and ranked sources, and Live TV channels. Video plays in the phone's browser. The computer does the source finding, checks, backup sources and headers, so it must stay on and keep the app (or the command) running.
+Turn on **Watch on your phone** in Settings (`,`), or run `sports --web` (or `./sports-cli --web`) without the app. Either serves a page from this computer: live games with their checked and ranked sources, and Live TV channels. Video plays in the browser. The computer does the source finding, checks, backup sources and headers, so it must stay on and keep the app (or the command) running. The same page works on a phone, a computer, or a TV. A wide window uses two columns and larger type. Arrow keys move between controls. Escape, the remote Back key, or the on-screen back button returns to the previous list.
 
 1. Choose **Watch on your phone** in Settings, which shows the link and a message about it, or run `sports --web`, which prints one or more links, such as `http://your-mac.tailnet.ts.net:8765/abc123/`.
 2. Open a link on your phone. On the same Wi-Fi, any of them works. Away from home, install [Tailscale](https://tailscale.com) on both devices and use the `ts.net` or `100.x` link.
 3. On an iPhone, tap Share, then **Add to Home Screen**, to open it like an app.
 
-The random part of the link is its password. It stays the same between runs, so bookmarks keep working, and it's stored in your config file as `web_token`; delete that line to get a new link. Anyone with the link who can reach your computer can watch through it, so share it only with people you trust. Use `--web-port` to pick another port. Replays, search and the ad detector are terminal-only for now.
+The random part of the link is its password. It stays the same between runs, so bookmarks keep working, and it's stored in your config file as `web_token`; delete that line to get a new link. Anyone with the link who can reach your computer can watch through it, so share it only with people you trust. Use `--web-port` to pick another port. The ad detector stays in the terminal app.
 
 ## Native window (Mac, experimental)
 

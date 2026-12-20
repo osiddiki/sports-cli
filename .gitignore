@@ -12,6 +12,7 @@ __pycache__/
 build/
 dist/
 .DS_Store
+.vercel/
 
 # Screenshots mpv saves into the working directory.
 mpv-shot*
