@@ -155,6 +155,8 @@ A key that does nothing on the current screen says so on the status line. In sea
 
 `./sports-cli --tv` starts on live TV, `./sports-cli --league ncaaf` opens college football directly, and `./sports-cli --league nba --date 2026-10-31` picks a schedule date. `./sports-cli --list --league wnba` prints a plain-text schedule and the first game's streams; `./sports-cli --list --tv` prints the main channels. Run `./sports-cli --help` for all league codes.
 
+**When playback goes wrong.** Sports CLI keeps a record of each play on this computer: which source played, when the backup took over and why, segments a source got wrong or failed to send, how mpv ended and what its log warned about, and from the phone page, what the browser's player saw (start time, stalls, errors, the kind of device). `./sports-cli --report` summarizes the last 24 hours (`--report 72` for three days). The files are in `telemetry` beside the settings file, readable only by you, kept 14 days; stream addresses keep only their host, and nothing is sent anywhere. Set `SPORTS_TELEMETRY=0` to turn it off.
+
 ## Sources and options
 
 ### Live directories

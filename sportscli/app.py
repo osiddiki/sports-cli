@@ -24,7 +24,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from . import providers, relay, grading, checks, replays, smart_search, players, ad_mute, ai_ad_mute, breaks, tv, timeline
+from . import telemetry, providers, relay, grading, checks, replays, smart_search, players, ad_mute, ai_ad_mute, breaks, tv, timeline
 from zoneinfo import ZoneInfo
 from dataclasses import dataclass, field, replace
 
@@ -2782,7 +2782,14 @@ class App:
         rewind_note = (' Alt+r rewind, Alt+Home oldest, Alt+l live.' if rewinding else
                        ' Live rewind is unavailable for this stream.' if self.feed_context == 'live' and self.rewind_enabled() else '')
         self.message = 'Starting mpv. Press q in mpv to return.' + rewind_note + ad_note; self.render()
+        mpv_log = telemetry.mpv_log_path()
+        if mpv_log: command.insert(1, f'--log-file={mpv_log}')
+        started = time.monotonic()
+        telemetry.event('play', context=self.feed_context, league=self.league, source=feed.source, label=feed.label,
+                        stream=url, relayed=url.startswith('http://127.0.0.1'), rewind=bool(rewinding),
+                        platform=sys.platform)
         curses.def_prog_mode(); curses.endwin()
+        result = None
         try:
             result = subprocess.run(command, check=False)
             if result.returncode == 0:
@@ -2793,6 +2800,9 @@ class App:
         except OSError as e:
             self.message = f'Could not start mpv: {e}'
         finally:
+            telemetry.event('player_exit', status=getattr(result, 'returncode', None),
+                            seconds=time.monotonic() - started, source=feed.source,
+                            mpv=telemetry.summarize_mpv_log(mpv_log) if mpv_log else {})
             if monitor: monitor.stop()
             if preview: preview.close()
             if temporary: temporary.cleanup()
@@ -3572,6 +3582,8 @@ class App:
 
 def main():
     parser = argparse.ArgumentParser(description='Browse sports games and choose streams.')
+    parser.add_argument('--report', nargs='?', const=24, type=int, metavar='HOURS',
+                        help='Summarize recorded playback (switches, stalls, player errors) from the last HOURS (24)')
     parser.add_argument('--list', action='store_true', help='Print upcoming games and feed listings without a terminal UI')
     parser.add_argument('--date', help='Schedule date in YYYY-MM-DD (Eastern time)')
     parser.add_argument('--league', choices=LEAGUES, help='Open a league directly (default: choose in the app; nba for --list)')
@@ -3591,6 +3603,8 @@ def main():
     parser.add_argument('--record', metavar='DIR', type=pathlib.Path,
                         help='Save what mpv plays to DIR for this run, e.g. to label ad-detector training footage')
     args = parser.parse_args(); config = load_config()
+    if args.report is not None:
+        print(telemetry.report(args.report)); return 0
     if args.record:
         try: args.record.mkdir(parents=True, exist_ok=True)
         except OSError as exc:

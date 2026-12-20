@@ -21,7 +21,7 @@ import urllib.parse
 import urllib.error
 import zlib
 
-from . import audiosync, merge, providers
+from . import telemetry, audiosync, merge, providers
 from .live_rewind import RewindBuffer
 
 UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'
@@ -348,6 +348,8 @@ class Merged:
         self.clock_offset = {}  # backup index -> (primary_pts - backup_pts) % (1 << 33) for different encoders
         self.output_end_pts = None  # continuous 33-bit output PTS end for seamless cross-encoder rebasing
         self.last_span = None  # seconds of video in the segment _rebase_segment last saw
+        self.switch_reason = 'start'  # why the relay last changed source, for telemetry
+        self.reported_short = set()  # sources whose overstated segments were reported
         self.rebase_offset = {}  # source index -> 33-bit PTS/DTS/PCR delta applied to segments from that source
         self.kept = list(range(len(sources)))  # which of the offered sources survived prepare, in order
         self.aligned = set()  # backups whose clock matched the primary's in the background comparison
@@ -658,6 +660,7 @@ class Merged:
 
     def switch(self, reason):
         now = time.monotonic()
+        self.switch_reason = reason
         # A source left for being slow, stalling or failing a segment is not gone back to just for speed:
         # otherwise a flaky source and a slow one trade places every few seconds.
         self.sources[self.active]['lagging'] = now
@@ -926,6 +929,7 @@ class Merged:
                 if attempts >= 2:
                     # Nowhere else to get it: drop one segment rather than freeze live playback.
                     with self.lock: self.timeline.skip(self.active, segment)
+                    telemetry.event('relay_skip', sid=self.sid[:6], source=self.active, host=telemetry.scrub_url(segment.url))
                     return True
                 return False
             if owner is not source:
@@ -1104,6 +1108,8 @@ class Merged:
             gap = merge.pts_seconds((min_ts + delta) % merge.PTS_MOD, self.output_end_pts)
             if gap < -0.5 or gap > 2.5:
                 delta = (self.output_end_pts - min_ts) % merge.PTS_MOD
+                telemetry.event('relay_rebase', sid=self.sid[:6], source=source_index, gap=gap,
+                                host=telemetry.scrub_url(segment.url))
         elif abs(merge.pts_seconds(min_ts, self.output_end_pts)) <= 1.0:
             delta = 0
         else:
@@ -1128,9 +1134,16 @@ class Merged:
                     data = merge.trim_to_keyframe(data)
                 data = self._rebase_segment(source_index, source, segment, data)
                 span = self.last_span
+                if span and span < segment.duration * self.SHORT_SEGMENT and source_index not in self.reported_short:
+                    self.reported_short.add(source_index)
+                    telemetry.event('relay_short_segments', sid=self.sid[:6], source=source_index,
+                                    listed=segment.duration, video=span, host=telemetry.scrub_url(segment.url))
                 if span and span < segment.duration * self.SHORT_SEGMENT:
                     # The playlist overstates this segment (one source labels 2 s of video 9.28 s); list what it holds.
                     segment = merge.Segment(segment.seq, segment.url, round(span, 3), segment.pdt, segment.discontinuity)
+            if self.timeline.last_source is not None and source_index != self.timeline.last_source:
+                telemetry.event('relay_switch', sid=self.sid[:6], to=source_index, frm=self.timeline.last_source,
+                                reason=self.switch_reason, host=telemetry.scrub_url(segment.url))
             self.timeline.commit(source_index, segment, discontinuity, key, raw_pts,
                                  source['key_url'], source['key_iv'])
             self.cache[key] = data; self.cache_bytes += len(data)

@@ -30,7 +30,7 @@ from collections import OrderedDict
 from http import HTTPStatus
 from typing import NamedTuple
 
-from . import app, appletv, providers, relay, remote, replays, shows, smart_search, tv, webauth
+from . import telemetry, app, appletv, providers, relay, remote, replays, shows, smart_search, tv, webauth
 
 PORT = 8765
 TV_PORT_OFFSET = 1  # the home-network port that serves only TV links, next to the page's port
@@ -71,7 +71,8 @@ _API = (
     Api('api/replays', SESSION, lambda web, query: web.replays_list(query.get('league', 'nba'))),
     Api('api/search', SESSION, lambda web, query: web.search(query.get('q', ''))),
     Api('api/sources', SESSION, lambda web, query: {'sources': web.listing(query).rows()}),
-    Api('api/play', SESSION, lambda web, query: web.with_tv_url(web.play(query))),
+    Api('api/play', SESSION, lambda web, query: web.logged_play(query)),
+    Api('api/telemetry', SESSION, lambda web, query: web.client_event(query)),
     Api('api/app/view', SESSION, lambda web, query: web.screen().view()),
     Api('api/app/key', SESSION, lambda web, query: web.screen().key(query['k'], query.get('text'))),
     Api('api/app/exit', SESSION, lambda web, query: web.screen().exited(int(query.get('code', 0)))),
@@ -231,9 +232,43 @@ class Web:
             entry = self.tv_links.get(link)
             if (entry is None or not covers(entry) or now - entry['made'] > TV_LINK_LIFETIME
                     or now - entry['used'] > TV_LINK_IDLE):
+                why = ('unknown' if entry is None else 'not covered' if not covers(entry)
+                       else 'expired' if now - entry['made'] > TV_LINK_LIFETIME else 'idle')
+                telemetry.event('tv_link', ok=False, why=why)
                 raise LookupError('no such stream')
+            if not entry.get('reported'):
+                entry['reported'] = True
+                telemetry.event('tv_link', ok=True, media=bool(entry.get('media')), after=now - entry['made'])
             entry['used'] = now
             return entry
+
+    def logged_play(self, query):
+        """api/play, recorded: which source, how long resolving took, and whether it worked."""
+        started = time.monotonic()
+        fields = {'league': query.get('league'), 'kind': next((k for k in ('game', 'channel', 'replay', 'show') if k in query), None),
+                  'backup': query.get('backup') != '0', 'recover': query.get('recover') == '1'}
+        try:
+            data = self.with_tv_url(self.play(query))
+        except Exception as exc:
+            telemetry.event('web_play', ok=False, error=str(exc), seconds=time.monotonic() - started, **fields)
+            raise
+        telemetry.event('web_play', ok=True, seconds=time.monotonic() - started, note=data.get('note', ''),
+                        relayed='/p/' in str(data.get('url', '')), **fields)
+        return data
+
+    def client_event(self, query):
+        """What the page's player reports (errors, stalls, start time), at most a few a minute."""
+        now = time.monotonic()
+        with self.lock:
+            self.client_events = [t for t in getattr(self, 'client_events', []) if now - t < 60][-119:] + [now]
+            if len(self.client_events) > 120: return {'ok': False}
+        try: data = json.loads(str(query.get('e', ''))[:3000])
+        except ValueError: return {'ok': False}
+        if not isinstance(data, dict): return {'ok': False}
+        kind = str(data.pop('kind', ''))
+        if not re.fullmatch(r'client_[a-z_]{1,30}', kind): return {'ok': False}
+        telemetry.event(kind, **{str(k)[:40]: v for k, v in data.items()})
+        return {'ok': True}
 
     def tv_media(self, rest):
         """The episode file (or its subtitles) a TV link covers, as a media-folder path; LookupError otherwise."""
@@ -1514,6 +1549,7 @@ function startHls(session) {
   const Hls = session.Hls;
   const player = hls = new Hls({liveSyncDurationCount: 3});
   player.on(Hls.Events.ERROR, (_, error) => {
+    if (hls === player && error.fatal) report('hls_error', {type: error.type, details: error.details});
     if (hls !== player || !error.fatal) return;
     const restart = error.type !== Hls.ErrorTypes.NETWORK_ERROR ||
       error.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR || error.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT;
@@ -1849,6 +1885,26 @@ video.addEventListener('playing', () => {
   cancelRetry(playback);
   watchPlayback(playback);
   say('Playing' + (playback.note ? '. ' + playback.note : '.'));
+});
+// What the player saw, for sports --report on the computer serving this page. A pixel request works on old TVs.
+var reportBudget = 40, stallStart = 0;
+function report(kind, data) {
+  if (reportBudget-- <= 0 || typeof Image !== 'function') return;
+  var ua = navigator.userAgent || '';
+  var body = {kind: 'client_' + kind, device: smartTv() ? 'tv' : /iPhone|iPad/.test(ua) ? 'ios' : /Android/.test(ua) ? 'android' : 'desktop',
+    airplay: typeof wireless === 'function' && !!wireless(), live: !!(playback && playback.isLive), player: hls ? 'hls.js' : 'native', ua: ua.slice(0, 160)};
+  for (var k in data || {}) body[k] = data[k];
+  new Image().src = 'api/telemetry?e=' + encodeURIComponent(JSON.stringify(body));
+}
+video.addEventListener('loadstart', function () { if (playback && !playback.asked) playback.asked = Date.now(); });
+video.addEventListener('playing', function () {
+  if (!playback) return;
+  if (playback.asked && !playback.reportedStart) { playback.reportedStart = true; report('start', {seconds: (Date.now() - playback.asked) / 1000}); }
+  if (stallStart) { var waited = (Date.now() - stallStart) / 1000; stallStart = 0; if (waited > 1) report('stall', {seconds: waited, at: Math.round(video.currentTime)}); }
+});
+video.addEventListener('waiting', function () { if (playback && playback.started && !stallStart) stallStart = Date.now(); });
+video.addEventListener('error', function () {
+  if (playback && video.error) report('error', {code: video.error.code, message: String(video.error.message || '').slice(0, 120)});
 });
 for (const event of ['waiting', 'stalled']) {
   video.addEventListener(event, () => {

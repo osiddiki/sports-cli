@@ -1108,7 +1108,8 @@ class MultiSourceAndRebaseTest(unittest.TestCase):
             video = b''.join(ts_pes(0x100, 0xE0, start + k * 45000) for k in range(4))
             audio = b''.join(ts_pes(0x101, 0xC0, start - 657000 + k * 45000) for k in range(4))
             return audio + video
-        with patch.object(relay, '_download', side_effect=fetch), patch.object(relay.Merged, 'start'):
+        with patch.object(relay, '_download', side_effect=fetch), patch.object(relay.Merged, 'start'), \
+                patch.object(relay.telemetry, 'event') as recorded:
             server.add_merged([('https://only.example/live.m3u8', {}), ('https://backup.example/live.m3u8', {})])
             session = next(iter(server.merged.values()))
             for _ in range(4): session.pump()
@@ -1118,6 +1119,9 @@ class MultiSourceAndRebaseTest(unittest.TestCase):
         for earlier, later in zip(starts, starts[1:]):
             self.assertAlmostEqual(merge.pts_seconds(later, earlier), 2.0, places=2)
         self.assertTrue(all(abs(entry[2] - 2.0) < .01 for entry in entries), [entry[2] for entry in entries])
+        # Recorded once, so sports --report shows which source was broken.
+        self.assertEqual([c.args[0] for c in recorded.call_args_list].count('relay_short_segments'), 1)
+        self.assertNotIn('relay_rebase', [c.args[0] for c in recorded.call_args_list])
 
     def test_merged_aggregates_multiple_backups_and_fails_over_through_pool(self):
         server = relay.Relay()
