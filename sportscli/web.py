@@ -78,7 +78,12 @@ _API = (
     Api('api/app/key', SESSION, lambda web, query: web.screen().key(query['k'], query.get('text'))),
     Api('api/app/exit', SESSION, lambda web, query: web.screen().exited(int(query.get('code', 0)))),
 )
+# The public hosted page is browse and play only. The shared terminal screens
+# (Settings, add-on URL, ad detector, phone server) stay on the passworded --web link.
+_REMOTE_API = frozenset({'api/app/view', 'api/app/key', 'api/app/exit'})
+_HOSTED_API = tuple(api for api in _API if api.name not in _REMOTE_API)
 _API_HANDLERS = {api.name: api.handler for api in _API}
+_HOSTED_HANDLERS = {api.name: api.handler for api in _HOSTED_API}
 
 
 def password_routes(token):
@@ -112,7 +117,7 @@ def hosted_routes(token):
             Route('GET', f'{prefix}/manifest.json', PUBLIC, 'exact'),
             Route('GET', f'{prefix}/p/', PUBLIC, 'prefix'),
         ])
-        routes.extend(Route('GET', f'{prefix}/{api.name}', PUBLIC, 'exact') for api in _API)
+        routes.extend(Route('GET', f'{prefix}/{api.name}', PUBLIC, 'exact') for api in _HOSTED_API)
     return routes
 
 
@@ -323,6 +328,8 @@ class Web:
 
     def screen(self):
         """The terminal app's screens for the OpenTUI front end, started on its first request."""
+        if self.public_host:
+            raise RuntimeError('the public page has no remote screens')
         with self.lock:
             if self.remote is None: self.remote = remote.Remote(self.config)
             return self.remote
@@ -993,7 +1000,7 @@ def start(config, host='0.0.0.0', port=PORT, *, behind_proxy=False, stateless=Fa
                 if path.startswith('p/'):
                     body, kind = web.proxy(path[2:].split('.')[0])
                     return self.reply(200, body, kind)
-                handler = _API_HANDLERS.get(path)
+                handler = (_HOSTED_HANDLERS if public_host else _API_HANDLERS).get(path)
                 if handler is None: return self.reply(404, b'Not found', 'text/plain')
                 self.reply(200, json.dumps(handler(web, query)).encode(), 'application/json', compress=path in COMPRESSIBLE_ROUTES)
             except (BrokenPipeError, ConnectionResetError):

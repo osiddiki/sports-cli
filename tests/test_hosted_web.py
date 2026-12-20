@@ -153,6 +153,19 @@ class PublicHostTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)[0]['id'], 'nba')
 
+    def test_remote_screens_are_not_on_the_public_page(self):
+        for path in ('/api/app/view', '/api/app/key?k=Enter', '/api/app/exit',
+                     f'/{TOKEN}/api/app/view', f'/{TOKEN}/api/app/key?k=s'):
+            status, _headers, body = call(self.wsgi, 'GET', path, self.https())
+            self.assertEqual(status, 404, path)
+            self.assertNotIn(b'Settings', body)
+        names = {path for _method, path, _access, _kind in web.hosted_routes(TOKEN)}
+        self.assertNotIn('/api/app/view', names)
+        self.assertNotIn('/api/app/key', names)
+        self.assertNotIn('/api/app/exit', names)
+        with self.assertRaises(RuntimeError):
+            self.page.screen()
+
     def test_token_path_still_works(self):
         status, _headers, body = call(self.wsgi, 'GET', f'/{TOKEN}/api/leagues', self.https())
         self.assertEqual(status, 200)
