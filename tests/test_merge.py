@@ -35,6 +35,12 @@ def ts_with_pts_dts_pcr(pts, dts, pcr):
     return packet + b'\xff' * (188 - len(packet))
 
 
+def ts_pes(pid, stream_id, pts):
+    """One transport packet that starts a PES for `stream_id` on `pid` with this PTS."""
+    pes = bytes([0, 0, 1, stream_id, 0, 0, 0x80, 0x80, 5]) + merge._encode_pes_ts(pts, 2)
+    return bytes([0x47, 0x40 | (pid >> 8), pid & 0xff, 0x10]) + pes + b'\xff' * (184 - len(pes))
+
+
 class MergeTest(unittest.TestCase):
     def test_parses_media_playlists_and_rejects_features_it_cannot_splice(self):
         parsed = playlist('a_', 10, 12)
@@ -1087,6 +1093,31 @@ class MultiSourceAndRebaseTest(unittest.TestCase):
             diff = merge.pts_seconds(later, earlier)
             self.assertGreater(diff, 0.5)
             self.assertLess(diff, 3.0)
+
+    def test_audio_muxed_away_from_video_does_not_push_each_segment_later(self):
+        # A real restream: each segment is listed as 9.28 s but holds 2 s of video, and its audio is stamped
+        # 7.3 s before its video. Measured across both, each segment seemed to overlap the last by 7.3 s, so
+        # the relay pushed every one later: 2 s of picture, then 7 s frozen, with the sound still going.
+        server = relay.Relay()
+        self.addCleanup(server.close)
+        def fetch(url, *args, **kwargs):
+            if url.endswith('.m3u8'):
+                return ('\n'.join(['#EXTM3U', '#EXT-X-TARGETDURATION:10', '#EXT-X-MEDIA-SEQUENCE:0'] +
+                                  [f'#EXTINF:9.28,\nseg{n:03d}.ts' for n in range(6)]) + '\n').encode()
+            start = (2000 + 2 * int(url[-6:-3])) * 90000
+            video = b''.join(ts_pes(0x100, 0xE0, start + k * 45000) for k in range(4))
+            audio = b''.join(ts_pes(0x101, 0xC0, start - 657000 + k * 45000) for k in range(4))
+            return audio + video
+        with patch.object(relay, '_download', side_effect=fetch), patch.object(relay.Merged, 'start'):
+            server.add_merged([('https://only.example/live.m3u8', {}), ('https://backup.example/live.m3u8', {})])
+            session = next(iter(server.merged.values()))
+            for _ in range(4): session.pump()
+            entries = list(session.timeline.entries)
+            self.assertGreaterEqual(len(entries), 3)
+            starts = [merge.video_bounds(session.segment(entry[1]))[0] for entry in entries]
+        for earlier, later in zip(starts, starts[1:]):
+            self.assertAlmostEqual(merge.pts_seconds(later, earlier), 2.0, places=2)
+        self.assertTrue(all(abs(entry[2] - 2.0) < .01 for entry in entries), [entry[2] for entry in entries])
 
     def test_merged_aggregates_multiple_backups_and_fails_over_through_pool(self):
         server = relay.Relay()

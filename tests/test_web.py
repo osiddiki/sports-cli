@@ -593,7 +593,11 @@ vm.runInContext(pageScript, sandbox);
   assert.strictEqual(hlsInstances[hlsInstances.length - 1].url, '/secret/p/second.m3u8');
   sandbox.stop();
 
+  // A smart TV claims native HLS, but its built-in player gives up on a source switch: it gets hls.js.
+  sandbox.navigator.userAgent = 'Mozilla/5.0 (SMART-TV; Linux; Tizen 5.0) AppleWebKit/537.36 SamsungBrowser/2.2 TV Safari/537.36';
+  assert.strictEqual(Boolean(sandbox.smartTv()), true, 'a Samsung TV browser must count as a smart TV');
   sandbox.navigator.userAgent = 'iPhone Safari/18';
+  assert.strictEqual(Boolean(sandbox.smartTv()), false, 'an iPhone is not a smart TV');
   elements.video.canPlayType = () => 'maybe';
   let opens = 0;
   sandbox.fetch = async () => ({ok: true, json: async () => ({url: '/secret/p/native-' + (++opens) + '.m3u8'})});

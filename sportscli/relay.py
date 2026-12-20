@@ -307,6 +307,7 @@ class Merged:
     SAME_CLOCK = 90    # transport-stream timestamps this close are one encoder's clock, which realigns exactly
     CACHE_BYTES = 192 * 1024 * 1024
     RETURN_AFTER = 90  # seconds both feeds must be steady before playback returns to the chosen source
+    SHORT_SEGMENT = .6  # video under this share of the listed duration: list the measured duration instead
     MAX_RETURNS = 1  # automatic returns to the chosen source per session, so a flaky primary cannot bounce playback
     PREPARE_WAIT = 1   # seconds a backup's playlist may take before playback starts without it
     PROBE_WAIT = 0.5  # seconds spent reading one segment from each backup to rank it by clock
@@ -346,6 +347,7 @@ class Merged:
         self.exact = set()  # sources whose timestamps matched the chosen source's, so switching back is exact
         self.clock_offset = {}  # backup index -> (primary_pts - backup_pts) % (1 << 33) for different encoders
         self.output_end_pts = None  # continuous 33-bit output PTS end for seamless cross-encoder rebasing
+        self.last_span = None  # seconds of video in the segment _rebase_segment last saw
         self.rebase_offset = {}  # source index -> 33-bit PTS/DTS/PCR delta applied to segments from that source
         self.kept = list(range(len(sources)))  # which of the offered sources survived prepare, in order
         self.aligned = set()  # backups whose clock matched the primary's in the background comparison
@@ -1085,7 +1087,14 @@ class Merged:
         """Shift MPEG-TS PTS/DTS/PCR so cross-encoder switches keep a monotonic output timeline."""
         if source['key_url'] or source['init_url'] or len(data) < 188 or data[0] != 0x47:
             return data
-        min_ts, max_ts = merge.ts_timestamp_bounds(data)
+        video = merge.video_bounds(data)
+        self.last_span = None
+        if video:
+            min_ts, max_ts, frames = video
+            frame = round((max_ts - min_ts) % merge.PTS_MOD / (frames - 1)) if frames > 1 else 3003
+            if frames > 1: self.last_span = ((max_ts - min_ts) % merge.PTS_MOD + frame) / 90000
+        else:
+            (min_ts, max_ts), frame = merge.ts_timestamp_bounds(data), 3003
         if min_ts is None:
             return data
         if self.output_end_pts is None:
@@ -1107,7 +1116,7 @@ class Merged:
         if out_max == out_min:
             self.output_end_pts = (out_min + round(segment.duration * 90000)) % merge.PTS_MOD
         else:
-            self.output_end_pts = (out_max + 3003) % merge.PTS_MOD
+            self.output_end_pts = (out_max + frame) % merge.PTS_MOD
         return data
 
     def _commit_segment(self, source_index, source, segment, discontinuity, data):
@@ -1118,6 +1127,10 @@ class Merged:
                 if discontinuity or self.timeline.gap or self.output_end_pts is None:
                     data = merge.trim_to_keyframe(data)
                 data = self._rebase_segment(source_index, source, segment, data)
+                span = self.last_span
+                if span and span < segment.duration * self.SHORT_SEGMENT:
+                    # The playlist overstates this segment (one source labels 2 s of video 9.28 s); list what it holds.
+                    segment = merge.Segment(segment.seq, segment.url, round(span, 3), segment.pdt, segment.discontinuity)
             self.timeline.commit(source_index, segment, discontinuity, key, raw_pts,
                                  source['key_url'], source['key_iv'])
             self.cache[key] = data; self.cache_bytes += len(data)

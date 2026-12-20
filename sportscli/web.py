@@ -1312,9 +1312,11 @@ function legacyGet(path) {
 }
 let hlsLibrary;
 function nativeHls() { return video.canPlayType('application/vnd.apple.mpegurl') || video.canPlayType('application/x-mpegurl'); }
+// A smart TV says it plays HLS, but its built-in player gives up on a source switch or a gap; hls.js recovers.
+function smartTv() { return /Tizen|SMART-TV|SmartTV|Web0S|webOS|NetCast|HbbTV|VIDAA|BRAVIA/i.test(navigator.userAgent); }
 function browserHls() {
   const safari = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Safari\//.test(navigator.userAgent) && !/Chrome|Chromium|Android/.test(navigator.userAgent));
-  if (safari || nativeHls()) return Promise.resolve(null);
+  if (safari || (nativeHls() && !smartTv())) return Promise.resolve(null);
   if (!hlsLibrary) hlsLibrary = new Promise(resolve => {
     const script = document.createElement('script');
     script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js';

@@ -218,6 +218,21 @@ def ts_timestamp_bounds(data):
     return min_ts, max_ts
 
 
+def video_bounds(data):
+    """(first, last, frames) of the video PES timestamps in an MPEG-TS segment, or None without video.
+
+    Continuity is measured on one stream: a source can mux its audio seconds away from its video, so
+    bounds taken across both would see an overlap or a gap that neither stream has."""
+    first = last = None
+    frames = 0
+    for _, _, sid, pts, _ in _pes_starts(data):
+        if not 0xE0 <= sid <= 0xEF or pts is None: continue
+        frames += 1
+        if first is None or pts_seconds(first, pts) > 0: first = pts
+        if last is None or pts_seconds(pts, last) > 0: last = pts
+    return (first, last, frames) if first is not None else None
+
+
 def rebase_ts(data, delta):
     """Shift every PES PTS/DTS and adaptation-field PCR in an MPEG-TS segment by delta (mod 2^33)."""
     delta %= PTS_MOD
