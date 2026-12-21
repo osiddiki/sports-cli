@@ -1,6 +1,6 @@
 # Sports CLI
 
-Find a game or replay in your terminal, choose a source, and play it in mpv, IINA, or Celluloid. Search suggestions appear as you type; the app loads only the relevant schedules and replay catalogs, then finds streams for the game you select. Its compact browsing flow takes inspiration from [ani-cli](https://github.com/pystardust/ani-cli).
+Find a game or replay in your terminal, choose a source, and play it in mpv, IINA, or Celluloid — or watch directly in your browser at [sports.apps.grok.bot](https://sports.apps.grok.bot). Search suggestions appear as you type; the app loads only the relevant schedules and replay catalogs, then finds streams for the game you select. Its compact browsing flow takes inspiration from [ani-cli](https://github.com/pystardust/ani-cli).
 
 Live schedules cover NBA, WNBA, NFL, NCAA football, men's and women's NCAA basketball, MLB, NHL, and soccer: MLS, Premier League, La Liga, Bundesliga, Serie A, Ligue 1, Liga MX, and UEFA Champions League. Search includes replays from supported archives.
 
@@ -107,6 +107,8 @@ Schedule searches query at most three relevant leagues. The app fetches broadcas
 When using mpv, close its window or press `q` in mpv to return to the picker. IINA and Celluloid open separate windows, leaving the picker usable. **Keep the terminal app open while playing a local relay stream.**
 
 ## Watch on your phone
+
+You can use the hosted web page directly at [sports.apps.grok.bot](https://sports.apps.grok.bot) with no install, or run your own copy from this computer.
 
 Turn on **Watch on your phone** in Settings (`,`), or run `sports --web` (or `./sports-cli --web`) without the app. Either serves a page from this computer: live games with their checked and ranked sources, and Live TV channels. Video plays in the browser. The computer does the source finding, checks, backup sources and headers, so it must stay on and keep the app (or the command) running. The same page works on a phone, a computer, or a TV. A wide window uses two columns and larger type. Arrow keys move between controls. Escape, the remote Back key, or the on-screen back button returns to the previous list.
 
