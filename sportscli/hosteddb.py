@@ -100,6 +100,20 @@ def _ensure_psycopg():
         return None
 
 
+def _close_pool():
+    global _POOL
+    conn, _POOL = _POOL, None
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _is_stale(conn):
+    return bool(getattr(conn, 'closed', False) or getattr(conn, 'broken', False))
+
+
 def _pool():
     global _POOL, _MIGRATED
     url = _database_url()
@@ -107,12 +121,20 @@ def _pool():
         if _published() and not _building():
             _LOG.warning('DATABASE_URL is not set; using in-process store')
         return None
+    if _POOL is not None and _is_stale(_POOL):
+        _close_pool()
     if _POOL is None:
         driver = _ensure_psycopg()
         if driver is None:
             return None
         try:
-            _POOL = driver.Connection.connect(url, autocommit=True)
+            _POOL = driver.Connection.connect(url, autocommit=True, connect_timeout=5)
+        except TypeError:
+            try:
+                _POOL = driver.Connection.connect(url, autocommit=True)
+            except Exception:
+                _LOG.warning('could not connect to postgres; using in-process store')
+                return None
         except Exception:
             _LOG.warning('could not connect to postgres; using in-process store')
             return None
@@ -122,9 +144,29 @@ def _pool():
             _MIGRATED = True
         except Exception:
             _LOG.warning('could not apply sports migrations; using in-process store')
-            _POOL = None
+            _close_pool()
             return None
     return _POOL
+
+
+def _run(op, fallback):
+    """Run one DB operation under _LOCK, reconnecting once if an idle connection closed."""
+    with _LOCK:
+        conn = _pool()
+        if conn is None:
+            return fallback()
+        try:
+            return op(conn)
+        except Exception:
+            _close_pool()
+            conn = _pool()
+            if conn is not None:
+                try:
+                    return op(conn)
+                except Exception:
+                    _close_pool()
+            _LOG.warning('postgres query failed after reconnect; using in-process store')
+            return fallback()
 
 
 def _migration_texts():
@@ -199,77 +241,87 @@ class Store:
 
     def put_game(self, league, game):
         payload = encode_game(game)
-        conn = _pool()
-        if conn is None:
-            with _LOCK:
-                _MEMORY['games'][f'{league}:{game.id}'] = payload
-            return
-        conn.execute(
-            'insert into sports_games (league, game_id, payload) values (%s, %s, %s::jsonb) '
-            'on conflict (league, game_id) do update set payload = excluded.payload, updated_at = now()',
-            (league, game.id, json.dumps(payload)))
+
+        def write_db(conn):
+            conn.execute(
+                'insert into sports_games (league, game_id, payload) values (%s, %s, %s::jsonb) '
+                'on conflict (league, game_id) do update set payload = excluded.payload, updated_at = now()',
+                (league, game.id, json.dumps(payload)))
+
+        def write_mem():
+            _MEMORY['games'][f'{league}:{game.id}'] = payload
+
+        _run(write_db, write_mem)
 
     def get_game(self, league, game_id):
-        conn = _pool()
-        if conn is None:
-            with _LOCK:
-                payload = _MEMORY['games'].get(f'{league}:{game_id}')
+        def read_db(conn):
+            row = conn.execute(
+                'select payload from sports_games where league = %s and game_id = %s',
+                (league, game_id)).fetchone()
+            return decode_game(row[0]) if row else None
+
+        def read_mem():
+            payload = _MEMORY['games'].get(f'{league}:{game_id}')
             return decode_game(payload) if payload else None
-        row = conn.execute(
-            'select payload from sports_games where league = %s and game_id = %s',
-            (league, game_id)).fetchone()
-        return decode_game(row[0]) if row else None
+
+        return _run(read_db, read_mem)
 
     def put_replay(self, replay_id, game):
         payload = encode_replay(game)
-        conn = _pool()
-        if conn is None:
-            with _LOCK:
-                _MEMORY['replays'][replay_id] = payload
-                order = _MEMORY['meta'].setdefault('replay_order', [])
-                if replay_id in order:
-                    order.remove(replay_id)
-                order.append(replay_id)
-                while len(order) > 250:
-                    old = order.pop(0)
-                    _MEMORY['replays'].pop(old, None)
-            return
-        conn.execute(
-            'insert into sports_replays (replay_id, payload) values (%s, %s::jsonb) '
-            'on conflict (replay_id) do update set payload = excluded.payload, updated_at = now()',
-            (replay_id, json.dumps(payload)))
-        conn.execute(
-            'delete from sports_replays where replay_id in ('
-            'select replay_id from sports_replays order by updated_at desc offset 250)')
+
+        def write_db(conn):
+            conn.execute(
+                'insert into sports_replays (replay_id, payload) values (%s, %s::jsonb) '
+                'on conflict (replay_id) do update set payload = excluded.payload, updated_at = now()',
+                (replay_id, json.dumps(payload)))
+            conn.execute(
+                'delete from sports_replays where replay_id in ('
+                'select replay_id from sports_replays order by updated_at desc offset 250)')
+
+        def write_mem():
+            _MEMORY['replays'][replay_id] = payload
+            order = _MEMORY['meta'].setdefault('replay_order', [])
+            if replay_id in order:
+                order.remove(replay_id)
+            order.append(replay_id)
+            while len(order) > 250:
+                old = order.pop(0)
+                _MEMORY['replays'].pop(old, None)
+
+        _run(write_db, write_mem)
 
     def get_replay(self, replay_id):
-        conn = _pool()
-        if conn is None:
-            with _LOCK:
-                payload = _MEMORY['replays'].get(replay_id)
+        def read_db(conn):
+            row = conn.execute(
+                'select payload from sports_replays where replay_id = %s', (replay_id,)).fetchone()
+            return decode_replay(row[0]) if row else None
+
+        def read_mem():
+            payload = _MEMORY['replays'].get(replay_id)
             return decode_replay(payload) if payload else None
-        row = conn.execute(
-            'select payload from sports_replays where replay_id = %s', (replay_id,)).fetchone()
-        return decode_replay(row[0]) if row else None
+
+        return _run(read_db, read_mem)
 
 
 def proxy_secret():
     """A stable sealing key. Generated once and kept in the database (or process memory)."""
-    conn = _pool()
-    if conn is None:
-        with _LOCK:
-            value = _MEMORY['meta'].get('proxy_secret')
-            if not value:
-                value = secrets.token_urlsafe(32)
-                _MEMORY['meta']['proxy_secret'] = value
-            return value
-    row = conn.execute("select value from sports_meta where name = 'proxy_secret'").fetchone()
-    if row and row[0]:
+    def read_or_create_db(conn):
+        row = conn.execute("select value from sports_meta where name = 'proxy_secret'").fetchone()
+        if row and row[0]:
+            return row[0]
+        value = secrets.token_urlsafe(32)
+        conn.execute(
+            "insert into sports_meta (name, value) values ('proxy_secret', %s) "
+            "on conflict (name) do nothing",
+            (value,))
+        row = conn.execute("select value from sports_meta where name = 'proxy_secret'").fetchone()
         return row[0]
-    value = secrets.token_urlsafe(32)
-    conn.execute(
-        "insert into sports_meta (name, value) values ('proxy_secret', %s) "
-        "on conflict (name) do nothing",
-        (value,))
-    row = conn.execute("select value from sports_meta where name = 'proxy_secret'").fetchone()
-    return row[0]
+
+    def read_or_create_mem():
+        value = _MEMORY['meta'].get('proxy_secret')
+        if not value:
+            value = secrets.token_urlsafe(32)
+            _MEMORY['meta']['proxy_secret'] = value
+        return value
+
+    return _run(read_or_create_db, read_or_create_mem)

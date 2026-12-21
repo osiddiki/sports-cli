@@ -59,16 +59,17 @@ def call(handler, method, path, headers=None, body=b'', scheme='https'):
 
 
 class PageLayoutTests(unittest.TestCase):
-    def test_phone_column_stays_and_wide_screens_get_remote_keys(self):
-        self.assertIn('max-width:820px', web.PAGE)
-        self.assertIn('@media (min-width:800px)', web.PAGE)
-        self.assertIn('@media (min-width:1200px)', web.PAGE)
+    def test_cli_column_wrapped_leagues_and_keyboard_controls(self):
+        self.assertIn('max-width:720px', web.PAGE)
+        self.assertIn('.chips{display:flex;flex-wrap:wrap', web.PAGE)
+        self.assertNotIn('scrollSelectedChip', web.PAGE)
+        self.assertNotIn('font-size:22px', web.PAGE)
         self.assertIn('ArrowDown', web.PAGE)
         self.assertIn('keyCode === 461', web.PAGE)
         self.assertIn('keyCode === 10009', web.PAGE)
         self.assertIn('Press play to start.', web.PAGE)
-        self.assertIn('margin:0 0 8px', web.PAGE)
-        self.assertIn('outline:3px solid', web.PAGE)
+        self.assertIn('outline:2px solid', web.PAGE)
+        self.assertIn('prefers-reduced-motion:reduce', web.PAGE)
 
 
 class TicketTests(unittest.TestCase):
@@ -358,6 +359,67 @@ class WsgiEntryTests(unittest.TestCase):
         self.assertGreaterEqual(len(first), 16)
         self.assertEqual(first, second)
         self.assertEqual(conn.meta['proxy_secret'], first)
+        hosteddb.reset()
+
+    def test_closed_postgres_connection_reconnects_for_games(self):
+        class DeadConn:
+            def execute(self, sql, params=None):
+                raise RuntimeError('the connection is closed')
+
+            def close(self):
+                pass
+
+        class LiveConn:
+            def __init__(self):
+                self.games = {}
+                self.rows = []
+
+            def execute(self, sql, params=None):
+                text = ' '.join(sql.split()).lower()
+                if 'insert into sports_games' in text:
+                    self.games[(params[0], params[1])] = json.loads(params[2])
+                    self.rows = []
+                elif 'select payload from sports_games' in text:
+                    payload = self.games.get((params[0], params[1]))
+                    self.rows = [(payload,)] if payload else []
+                else:
+                    self.rows = []
+                return self
+
+            def fetchone(self):
+                return self.rows[0] if self.rows else None
+
+        hosteddb.reset()
+        live = LiveConn()
+        conns = iter([DeadConn(), live, live])
+        start = __import__('datetime').datetime.now(__import__('datetime').timezone.utc)
+        game = app.Game('g9', 'Lakers vs Celtics', start, 'Lakers', 'Celtics', 'Lakers', 'Celtics', ['ESPN'], 'nba')
+        with mock.patch.object(hosteddb, '_pool', side_effect=lambda: next(conns)):
+            store = hosteddb.Store()
+            store.put_game('nba', game)
+            loaded = store.get_game('nba', 'g9')
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded.title, 'Lakers vs Celtics')
+        hosteddb.reset()
+
+    def test_unreachable_postgres_falls_back_to_memory_without_error(self):
+        class DeadConn:
+            def execute(self, sql, params=None):
+                raise RuntimeError('the connection is closed')
+
+            def close(self):
+                pass
+
+        hosteddb.reset()
+        hosteddb._MEMORY['games'] = {}
+        start = __import__('datetime').datetime.now(__import__('datetime').timezone.utc)
+        game = app.Game('g10', 'Knicks vs Heat', start, 'Knicks', 'Heat', 'Knicks', 'Heat', ['TNT'], 'nba')
+        with mock.patch.object(hosteddb, '_pool', side_effect=lambda: DeadConn()):
+            store = hosteddb.Store()
+            store.put_game('nba', game)
+            loaded = store.get_game('nba', 'g10')
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded.title, 'Knicks vs Heat')
         hosteddb.reset()
 
 

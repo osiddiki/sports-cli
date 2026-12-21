@@ -1128,68 +1128,164 @@ PAGE = r'''<!doctype html>
 <link rel="manifest" href="manifest.json">
 <title>Sports CLI</title>
 <style>
+:root{
+  --bg:#0a0a0a;
+  --surface:#111111;
+  --hover:#171717;
+  --border:#222222;
+  --border-strong:#333333;
+  --fg:#ededed;
+  --muted:#888888;
+  --dim:#5c5c5c;
+  --ok:#22c55e;
+  --warn:#eab308;
+  --bad:#ef4444;
+  --ease:cubic-bezier(0.23,1,0.32,1);
+  --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono",monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Inter","Segoe UI",sans-serif;
+}
 *{box-sizing:border-box}
 a{color:inherit;text-decoration:none}
-html{background:#0b0d10}
-body{margin:0;background:#0b0d10;color:#e8ecf0;font:16px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
-  padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
-header,main{display:block}
-header{position:sticky;top:0;z-index:2;background:rgba(11,13,16,.94);backdrop-filter:blur(8px);border-bottom:1px solid #262c33}
-.hdr{max-width:820px;margin:0 auto;padding:10px 16px;display:flex;align-items:center;flex-wrap:wrap}
-header h1{font-size:17px;margin:0;flex:1;min-width:90px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-button,.tab{display:inline-block;font:inherit;color:#e8ecf0;background:#15191e;border:1px solid #262c33;border-radius:10px;padding:7px 11px;cursor:pointer;font-size:14px}
-button:hover,.tab:hover{border-color:#3a434d}
-.tab.on{background:#4aa3ff;border-color:#4aa3ff;color:#0b0d10}
-.hdr .tab,.hdr #back{margin:2px 6px 2px 0}
-.logout-form{margin:0;display:inline-block}
-a:focus,button:focus,input:focus,video:focus{outline:3px solid #4aa3ff;outline-offset:2px}
-#back{display:none}
-main{max-width:820px;margin:0 auto;padding:12px 16px 40px}
-.chips{white-space:nowrap;overflow-x:auto;padding-bottom:8px;margin-bottom:8px;scrollbar-width:none}
-.chips::-webkit-scrollbar{display:none}
-.chips .tab,.bar > *{margin-right:8px}
-.bar{display:flex;align-items:center;margin-bottom:10px;flex-wrap:wrap}
-.bar .spacer{flex:1}
-.date-label{font-weight:600;font-size:15px;min-width:110px;text-align:center}
-.row{display:block;width:100%;text-align:left;background:#15191e;border:1px solid #262c33;border-radius:12px;padding:12px 14px;margin:0 0 8px;color:#e8ecf0}
-.row.active{border-color:#4aa3ff;box-shadow:0 0 0 1px #4aa3ff}
-.row .t{font-weight:600}
-.row .s{color:#a1aab4;font-size:14px;margin-top:2px}
-.live{color:#f85149;font-weight:700;font-size:12px;margin-right:6px;letter-spacing:.03em}
-.sec{font-size:13px;font-weight:700;color:#a1aab4;text-transform:uppercase;letter-spacing:.05em;margin:16px 0 8px}
-.Smooth,.OK{color:#3fb950}.lag{color:#d29922}.fail{color:#f85149}
-input{width:100%;font:inherit;color:#e8ecf0;background:#15191e;border:1px solid #262c33;border-radius:10px;padding:10px 12px;margin-bottom:10px}
-#player-wrap{display:none;margin-bottom:10px}
-video{width:100%;background:#000;border-radius:12px;aspect-ratio:16/9;display:block;margin-bottom:8px}
-#status{color:#a1aab4;font-size:14px;margin:6px 0 10px;min-height:1em}
-.muted{color:#a1aab4}
-a:focus,button:focus,input:focus,video:focus{outline:3px solid #4aa3ff;outline-offset:2px}
-a>button{pointer-events:none}
-.row,.tab,button,input,video{scroll-margin:72px}
-@media (min-width:800px) and (min-height:480px){
-  body{font-size:20px}
-  .hdr,main{max-width:1200px}
-  header h1{font-size:24px}
-  button,.tab,.row{padding:12px 16px}
-  button,.tab,.row .s{font-size:16px}
-  #games,#ch,#rep{display:grid;grid-template-columns:1fr 1fr;gap:8px}
-  #games>p,#ch>p,#rep>p{grid-column:1 / -1}
+html{background:var(--bg);color-scheme:dark;-webkit-text-size-adjust:100%}
+body{
+  margin:0;
+  background:var(--bg);
+  color:var(--fg);
+  font:14px/1.45 var(--sans);
+  -webkit-font-smoothing:antialiased;
+  text-rendering:optimizeLegibility;
+  padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
 }
-@media (min-width:1200px){
-  body{font-size:22px;padding-top:24px}
-  .hdr,main{max-width:1440px;padding-left:32px;padding-right:32px}
-  header h1{font-size:28px}
-  button,.tab{padding:12px 18px}
-  .row{padding:18px 20px}
-  video{border-radius:16px}
+header,main{display:block}
+header{
+  position:sticky;top:0;z-index:2;
+  background:var(--bg);
+  border-bottom:1px solid var(--border);
+}
+.hdr{
+  max-width:720px;margin:0 auto;padding:0 16px;
+  min-height:48px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+}
+header h1{
+  font:600 14px/1 var(--mono);letter-spacing:-0.01em;
+  margin:0;flex:1;min-width:96px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.nav{display:flex;align-items:center;gap:2px}
+.nav .tab{
+  font:500 13px/1 var(--sans);color:var(--muted);
+  background:transparent;border:0;border-radius:6px;
+  padding:7px 9px;cursor:pointer;
+  transition:color 120ms var(--ease),background-color 120ms var(--ease),transform 120ms var(--ease);
+}
+.nav .tab:hover{color:var(--fg);background:var(--surface)}
+.nav .tab.on{color:var(--fg);background:var(--hover)}
+.nav .tab:active,button:active,.chip:active{transform:scale(0.98)}
+button,.chip{
+  display:inline-flex;align-items:center;justify-content:center;gap:5px;
+  font:500 13px/1.2 var(--sans);color:var(--fg);
+  background:var(--surface);border:1px solid var(--border);border-radius:6px;
+  padding:6px 10px;cursor:pointer;
+  transition:color 120ms var(--ease),background-color 120ms var(--ease),border-color 120ms var(--ease),transform 120ms var(--ease);
+}
+button:hover,.chip:hover{border-color:var(--border-strong);background:var(--hover)}
+.chip{font:500 12px/1.2 var(--mono);color:var(--muted);padding:6px 8px}
+.chip.on,button.on{background:var(--fg);border-color:var(--fg);color:var(--bg)}
+.chip.on:hover,button.on:hover{background:#ffffff;border-color:#ffffff;color:var(--bg)}
+.logout-form{margin:0;display:inline-block}
+a:focus-visible,button:focus-visible,input:focus-visible,video:focus-visible{outline:2px solid var(--fg);outline-offset:2px}
+a:focus,button:focus,input:focus,video:focus{outline:2px solid var(--fg);outline-offset:2px}
+a:focus:not(:focus-visible),button:focus:not(:focus-visible){outline:none}
+#back{display:none;padding:5px 8px;font-family:var(--mono)}
+main{max-width:720px;margin:0 auto;padding:14px 16px 48px}
+.chips{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:12px}
+.bar{display:flex;align-items:center;gap:6px;margin-bottom:10px;flex-wrap:wrap}
+.bar .spacer{flex:1}
+.date-label{
+  font:500 13px/1.2 var(--mono);font-variant-numeric:tabular-nums;
+  color:var(--fg);min-width:96px;text-align:center;
+}
+.list{
+  border:1px solid var(--border);border-radius:8px;overflow:hidden;
+  background:var(--surface);
+}
+.row{
+  display:flex;align-items:baseline;justify-content:space-between;gap:12px;
+  width:100%;text-align:left;
+  background:transparent;border:0;border-bottom:1px solid #1b1b1b;border-radius:0;
+  padding:10px 12px;margin:0;color:var(--fg);
+  font:14px/1.35 var(--sans);
+  transition:background-color 120ms var(--ease);
+}
+.row:last-child{border-bottom:0}
+.row:hover{background:var(--hover)}
+.row.active{background:#1b1b1b;box-shadow:inset 2px 0 0 var(--fg)}
+.row .main-col{display:flex;align-items:baseline;gap:8px;min-width:0;flex:1}
+.row .idx{
+  font:12px/1 var(--mono);font-variant-numeric:tabular-nums;
+  color:var(--dim);min-width:16px;text-align:right;flex-shrink:0;
+}
+.row .t{font-weight:500;color:var(--fg);min-width:0;overflow:hidden;text-overflow:ellipsis}
+.row .s{
+  font:12px/1.3 var(--mono);font-variant-numeric:tabular-nums;
+  color:var(--muted);white-space:nowrap;flex-shrink:0;
+}
+.live{
+  display:inline-flex;align-items:center;gap:4px;
+  color:var(--bad);font:600 11px/1 var(--mono);letter-spacing:0.04em;
+  margin-right:6px;vertical-align:1px;
+}
+.live::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--bad);display:inline-block}
+.sec{
+  font:600 11px/1 var(--mono);color:var(--muted);
+  text-transform:uppercase;letter-spacing:0.08em;
+  margin:16px 0 6px;
+}
+.Smooth,.OK{color:var(--ok)}.lag{color:var(--warn)}.fail{color:var(--bad)}
+input{
+  width:100%;font:14px/1.4 var(--sans);color:var(--fg);
+  background:var(--surface);border:1px solid var(--border);border-radius:6px;
+  padding:9px 11px;margin-bottom:10px;
+  transition:border-color 120ms var(--ease);
+}
+input::placeholder{color:var(--dim)}
+input:focus{border-color:var(--border-strong)}
+#player-wrap{display:none;margin-bottom:12px}
+video{
+  width:100%;background:#000;border:1px solid var(--border);border-radius:8px;
+  aspect-ratio:16/9;display:block;margin-bottom:8px;
+}
+#status{
+  font:12px/1.4 var(--mono);color:var(--muted);
+  margin:0 0 10px;min-height:1.4em;
+}
+.muted{color:var(--muted);font:13px/1.5 var(--mono);margin:8px 0}
+.empty{padding:18px 12px;color:var(--muted);font:13px/1.5 var(--mono)}
+.foot-btn{margin-top:10px}
+a>button{pointer-events:none}
+.row,.tab,.chip,button,input,video{scroll-margin:64px}
+@media (max-width:540px){
+  .row{flex-direction:column;gap:3px;padding:11px 12px}
+  .row .s{padding-left:24px;white-space:normal}
+  .chip{padding:7px 9px}
+  button{padding:7px 10px}
+}
+@media (prefers-reduced-motion:reduce){
+  *{transition:none !important;scroll-behavior:auto !important}
 }
 </style></head><body>
-<header><div class="hdr"><button id="back" onclick="history.back()">&larr;</button><h1 id="title">Sports</h1>
-<a class="tab" id="tab-sports" href="#/">Sports</a><a class="tab" id="tab-tv" href="#/tv">TV</a><a class="tab" id="tab-replays" href="#/replays">Replays</a><a class="tab" id="tab-search" href="#/search">Search</a><!--LOGOUT--></div></header>
+<header><div class="hdr"><button id="back" onclick="history.back()" aria-label="Back">&larr;</button><h1 id="title">sports-cli</h1>
+<nav class="nav"><a class="tab" id="tab-sports" href="#/">Sports</a><a class="tab" id="tab-tv" href="#/tv">TV</a><a class="tab" id="tab-replays" href="#/replays">Replays</a><a class="tab" id="tab-search" href="#/search">Search</a></nav><!--LOGOUT--></div></header>
 <main><div id="player-wrap"><video id="video" controls playsinline autoplay tabindex="0"></video><div class="bar"><button id="jump-live" onclick="jumpLive()">Jump to live</button></div></div><div id="status" role="status">If this message stays here, this browser could not start Sports CLI. Try reloading or using another browser.</div><div id="view"></div></main>
 <script>
 const view = document.getElementById('view'), statusLine = document.getElementById('status'), video = document.getElementById('video'), playerWrap = document.getElementById('player-wrap'), jumpLiveBtn = document.getElementById('jump-live');
-let hls = null, timer = null, channels = null, replayLeagues = null, showFailed = false, sideFilter = 'all', route = 0;
+let hls = null, timer = null, channels = null, replayLeagues = null, leaguesCache = null, showFailed = false, sideFilter = 'all', route = 0;
+const SHORT_LEAGUE = {
+  nba: 'NBA', wnba: 'WNBA', ncaam: 'NCAAM', ncaaw: 'NCAAW',
+  nfl: 'NFL', ncaaf: 'NCAAF', mlb: 'MLB', nhl: 'NHL',
+  mls: 'MLS', epl: 'EPL', laliga: 'La Liga', bundesliga: 'Bundesliga',
+  seriea: 'Serie A', ligue1: 'Ligue 1', ligamx: 'Liga MX', ucl: 'UCL'
+};
 // Some embedded browsers disable storage for a site. Preferences are optional.
 function readPreference(key) {
   try { return window.localStorage.getItem(key); } catch (e) { return null; }
@@ -1197,13 +1293,12 @@ function readPreference(key) {
 function writePreference(key, value) {
   try { window.localStorage.setItem(key, value); } catch (e) {}
 }
-function scrollSelectedChip(chips) {
-  const selected = chips.querySelector('.on');
-  if (selected) chips.scrollLeft += selected.getBoundingClientRect().left - chips.getBoundingClientRect().left;
-}
 let backupEnabled = readPreference('backup') !== '0';
 let playback = null, activeSourceIdx = null;
 const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function leagueLabel(l) {
+  return SHORT_LEAGUE[l.id] || l.name.replace(/^Soccer:\s*/, '');
+}
 async function api(path) {
   const r = await fetch(path); const data = await r.json().catch(() => ({error: 'Bad reply'}));
   if (!r.ok) throw new Error(data.error || r.status); return data;
@@ -1223,7 +1318,7 @@ function browserHls() {
 }
 function frame(title, back, tab) {
   document.getElementById('title').textContent = title;
-  document.getElementById('back').style.display = back ? 'block' : 'none';
+  document.getElementById('back').style.display = back ? 'inline-flex' : 'none';
   for (const name of ['sports', 'tv', 'replays', 'search']) {
     const link = document.getElementById('tab-' + name);
     if (tab === name) { link.classList.add('on'); link.setAttribute('aria-current', 'page'); }
@@ -1272,6 +1367,9 @@ function formatDay(dayStr) {
   if (dayStr === todayStr()) return 'Today';
   const [y, m, d] = dayStr.split('-').map(Number);
   return new Date(y, m - 1, d).toLocaleDateString([], {weekday: 'short', month: 'short', day: 'numeric'});
+}
+function formatTime(iso) {
+  return new Date(iso).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
 }
 
 function retryPlayback(session, restart) {
@@ -1323,63 +1421,76 @@ function startHls(session) {
   player.attachMedia(video);
 }
 
+function gameRow(g, idx, league, showLeague) {
+  const meta = (showLeague ? esc(league.toUpperCase()) + ' · ' : '') + formatTime(g.start) + (g.tv ? ' · ' + esc(g.tv) : '');
+  return `<a class="row" href="#/game/${league}/${g.id}"><span class="main-col"><span class="idx">${idx + 1}</span><span class="t">${g.state === 'live' ? '<span class="live">LIVE</span>' : ''}${esc(g.title)}</span></span><span class="s">${meta}</span></a>`;
+}
+
 async function sports(league, day) {
   league = league || readPreference('league') || 'nba';
   day = day || todayStr();
   writePreference('league', league);
-  frame('Sports', false, 'sports'); stop();
-  view.innerHTML = `<div class="chips"></div><div class="bar"><a class="tab" href="#/league/${league}/${shiftDay(day, -1)}">&lsaquo; Prev</a><span class="date-label">${esc(formatDay(day))}</span><a class="tab" href="#/league/${league}/${shiftDay(day, 1)}">Next &rsaquo;</a><span class="spacer"></span>${day !== todayStr() ? `<a class="tab" href="#/league/${league}">Today</a>` : ''}</div><div id="games" class="muted">Loading games...</div>`;
+  frame('sports-cli', false, 'sports'); stop();
+  view.innerHTML = `<div class="chips"></div><div class="bar"><a class="chip" href="#/league/${league}/${shiftDay(day, -1)}">&lsaquo; Prev</a><span class="date-label">${esc(formatDay(day))}</span><a class="chip" href="#/league/${league}/${shiftDay(day, 1)}">Next &rsaquo;</a><span class="spacer"></span>${day !== todayStr() ? `<a class="chip" href="#/league/${league}">Today</a>` : ''}</div><div id="games" class="list"><div class="empty">Loading games...</div></div>`;
   const chips = view.querySelector('.chips'), list = document.getElementById('games'), mine = route;
-  api('api/leagues').then(leagues => {
+  const drawLeagues = leagues => {
     if (mine !== route) return;
-    chips.innerHTML = leagues.map(l => `<a class="tab${l.id === league ? ' on' : ''}" href="#/league/${l.id}/${day}">${esc(l.name)}</a>`).join('');
-    scrollSelectedChip(chips);
-  }).catch(() => { if (mine === route) chips.textContent = 'Could not load leagues.'; });
+    chips.innerHTML = leagues.map(l => `<a class="chip${l.id === league ? ' on' : ''}" href="#/league/${l.id}/${day}">${esc(leagueLabel(l))}</a>`).join('');
+  };
+  if (leaguesCache) {
+    drawLeagues(leaguesCache);
+  } else {
+    api('api/leagues').then(leagues => {
+      leaguesCache = leagues;
+      drawLeagues(leagues);
+    }).catch(() => { if (mine === route) chips.textContent = 'Could not load leagues.'; });
+  }
   try {
     const games = await api('api/games?league=' + encodeURIComponent(league) + '&day=' + encodeURIComponent(day)); if (mine !== route) return;
-    list.className = '';
-    list.innerHTML = games.length ? games.map(g => `<a class="row" href="#/game/${league}/${g.id}"><div class="t">${g.state === 'live' ? '<span class="live">LIVE</span>' : ''}${esc(g.title)}</div><div class="s">${new Date(g.start).toLocaleString([], {weekday:'short', hour:'numeric', minute:'2-digit'})}${g.tv ? ' · ' + esc(g.tv) : ''}</div></a>`).join('')
-      : '<p class="muted">No live or upcoming games for this date.</p>';
-  } catch (e) { list.textContent = 'Could not load games: ' + e.message; }
+    list.innerHTML = games.length
+      ? games.map((g, i) => gameRow(g, i, league, false)).join('')
+      : '<div class="empty">No live or upcoming games for this date.</div>';
+  } catch (e) { list.innerHTML = '<div class="empty">Could not load games: ' + esc(e.message) + '</div>'; }
 }
 
 async function tvList() {
-  frame('Live TV', false, 'tv'); stop();
-  view.innerHTML = '<input id="q" placeholder="Search channels" autocomplete="off"><div id="ch" class="muted">Loading channels...</div>';
+  frame('sports-cli / tv', false, 'tv'); stop();
+  view.innerHTML = '<input id="q" placeholder="Filter channels..." autocomplete="off"><div id="ch" class="list"><div class="empty">Loading channels...</div></div>';
   const mine = route;
-  try { channels = channels || await api('api/channels'); } catch (e) { document.getElementById('ch').textContent = 'Could not load channels: ' + e.message; return; }
+  try { channels = channels || await api('api/channels'); } catch (e) { document.getElementById('ch').innerHTML = '<div class="empty">Could not load channels: ' + esc(e.message) + '</div>'; return; }
   if (mine !== route) return;
   const q = document.getElementById('q'), box = document.getElementById('ch');
   const draw = () => {
     const words = q.value.toLowerCase().split(/\s+/).filter(Boolean);
     const hits = channels.filter(c => words.every(w => c.name.toLowerCase().includes(w)));
     const shown = words.length ? hits.slice(0, 200) : hits.filter(c => c.featured).concat(hits.filter(c => !c.featured).slice(0, 60));
-    box.className = '';
-    box.innerHTML = shown.map(c => `<a class="row" href="#/channel/${encodeURIComponent(c.name)}"><div class="t">${esc(c.name)}</div><div class="s">${c.count} source${c.count === 1 ? '' : 's'}</div></a>`).join('') + (hits.length > shown.length ? `<p class="muted">Search to see all ${hits.length} channels.</p>` : '');
+    box.innerHTML = shown.length
+      ? shown.map((c, i) => `<a class="row" href="#/channel/${encodeURIComponent(c.name)}"><span class="main-col"><span class="idx">${i + 1}</span><span class="t">${esc(c.name)}</span></span><span class="s">${c.count} src</span></a>`).join('')
+        + (hits.length > shown.length ? `<div class="empty">Showing ${shown.length} of ${hits.length} channels. Type to filter.</div>` : '')
+      : '<div class="empty">No matching channels.</div>';
   };
   q.oninput = draw; draw();
 }
 
 async function replaysView(league) {
-  frame('Replays', false, 'replays'); stop();
-  view.innerHTML = '<div class="chips"></div><div id="rep" class="muted">Loading replays...</div>';
+  frame('sports-cli / replays', false, 'replays'); stop();
+  view.innerHTML = '<div class="chips"></div><div id="rep" class="list"><div class="empty">Loading replays...</div></div>';
   const chips = view.querySelector('.chips'), box = document.getElementById('rep'), mine = route;
-  try { replayLeagues = replayLeagues || await api('api/replay_leagues'); } catch (e) { box.textContent = 'Could not load replay leagues.'; return; }
+  try { replayLeagues = replayLeagues || await api('api/replay_leagues'); } catch (e) { box.innerHTML = '<div class="empty">Could not load replay leagues.</div>'; return; }
   if (mine !== route) return;
   league = league || (replayLeagues.length ? replayLeagues[0].id : 'nba');
-  chips.innerHTML = replayLeagues.map(l => `<a class="tab${l.id === league ? ' on' : ''}" href="#/replays/${l.id}">${esc(l.name)}</a>`).join('');
-  scrollSelectedChip(chips);
+  chips.innerHTML = replayLeagues.map(l => `<a class="chip${l.id === league ? ' on' : ''}" href="#/replays/${l.id}">${esc(leagueLabel(l))}</a>`).join('');
   try {
     const items = await api('api/replays?league=' + encodeURIComponent(league)); if (mine !== route) return;
-    box.className = '';
-    box.innerHTML = items.length ? items.map(r => `<a class="row" href="#/replay/${encodeURIComponent(r.id)}/${encodeURIComponent(r.title)}"><div class="t">${esc(r.title)}</div><div class="s">${esc(r.day)} · ${r.count} source${r.count === 1 ? '' : 's'}</div></a>`).join('')
-      : '<p class="muted">No replays found for this league.</p>';
-  } catch (e) { box.textContent = 'Could not load replays: ' + e.message; }
+    box.innerHTML = items.length
+      ? items.map((r, i) => `<a class="row" href="#/replay/${encodeURIComponent(r.id)}/${encodeURIComponent(r.title)}"><span class="main-col"><span class="idx">${i + 1}</span><span class="t">${esc(r.title)}</span></span><span class="s">${esc(r.day)} · ${r.count} src</span></a>`).join('')
+      : '<div class="empty">No replays found for this league.</div>';
+  } catch (e) { box.innerHTML = '<div class="empty">Could not load replays: ' + esc(e.message) + '</div>'; }
 }
 
 async function searchView(initial) {
-  frame('Search', false, 'search'); stop();
-  view.innerHTML = `<input id="sq" placeholder="Search teams, games, channels, or replays" autocomplete="off" value="${esc(initial || '')}"><div id="sr" class="muted">Type a team, matchup, or channel name.</div>`;
+  frame('sports-cli / search', false, 'search'); stop();
+  view.innerHTML = `<input id="sq" placeholder="Search teams, games, channels, or replays..." autocomplete="off" value="${esc(initial || '')}"><div id="sr" class="muted">Type a team, matchup, or channel name.</div>`;
   const sq = document.getElementById('sq'), box = document.getElementById('sr'), mine = route;
   let debounce = null;
   const run = async () => {
@@ -1390,13 +1501,13 @@ async function searchView(initial) {
       const res = await api('api/search?q=' + encodeURIComponent(q)); if (mine !== route) return;
       let html = '';
       if (res.games && res.games.length) {
-        html += '<div class="sec">Live &amp; Upcoming</div>' + res.games.map(g => `<a class="row" href="#/game/${g.league}/${g.id}"><div class="t">${g.state === 'live' ? '<span class="live">LIVE</span>' : ''}${esc(g.title)}</div><div class="s">${esc(g.league.toUpperCase())} · ${new Date(g.start).toLocaleString([], {weekday:'short', hour:'numeric', minute:'2-digit'})}${g.tv ? ' · ' + esc(g.tv) : ''}</div></a>`).join('');
+        html += '<div class="sec">Live &amp; Upcoming</div><div class="list">' + res.games.map((g, i) => gameRow(g, i, g.league, true)).join('') + '</div>';
       }
       if (res.channels && res.channels.length) {
-        html += '<div class="sec">Channels</div>' + res.channels.map(c => `<a class="row" href="#/channel/${encodeURIComponent(c.name)}"><div class="t">${esc(c.name)}</div><div class="s">${c.count} source${c.count === 1 ? '' : 's'}</div></a>`).join('');
+        html += '<div class="sec">Channels</div><div class="list">' + res.channels.map((c, i) => `<a class="row" href="#/channel/${encodeURIComponent(c.name)}"><span class="main-col"><span class="idx">${i + 1}</span><span class="t">${esc(c.name)}</span></span><span class="s">${c.count} src</span></a>`).join('') + '</div>';
       }
       if (res.replays && res.replays.length) {
-        html += '<div class="sec">Replays</div>' + res.replays.map(r => `<a class="row" href="#/replay/${encodeURIComponent(r.id)}/${encodeURIComponent(r.title)}"><div class="t">${esc(r.title)}</div><div class="s">${esc(r.day)} · ${r.count} source${r.count === 1 ? '' : 's'}</div></a>`).join('');
+        html += '<div class="sec">Replays</div><div class="list">' + res.replays.map((r, i) => `<a class="row" href="#/replay/${encodeURIComponent(r.id)}/${encodeURIComponent(r.title)}"><span class="main-col"><span class="idx">${i + 1}</span><span class="t">${esc(r.title)}</span></span><span class="s">${esc(r.day)} · ${r.count} src</span></a>`).join('') + '</div>';
       }
       box.className = '';
       box.innerHTML = html || '<p class="muted">No matches found.</p>';
@@ -1410,22 +1521,24 @@ async function searchView(initial) {
 async function sources(query, title, tab, isLive = true) {
   frame(title, true, tab); stop();
   sideFilter = 'all';
-  view.innerHTML = '<p class="muted">Finding sources...</p>';
+  view.innerHTML = '<div class="list"><div class="empty">Finding sources...</div></div>';
   const mine = route;
   const draw = async (forceRefresh = false) => {
     if (mine !== route) return;
     let data;
-    try { data = await api('api/sources?' + query + (forceRefresh ? '&refresh=1' : '')); } catch (e) { view.innerHTML = '<p>Could not find sources: ' + esc(e.message) + '</p>'; return; }
+    try { data = await api('api/sources?' + query + (forceRefresh ? '&refresh=1' : '')); } catch (e) { view.innerHTML = '<div class="list"><div class="empty">Could not find sources: ' + esc(e.message) + '</div></div>'; return; }
     if (mine !== route) return;
     const rows = data.sources, hidden = rows.filter(r => r.hidden).length;
     const sides = new Set(rows.map(r => r.side).filter(s => s && s !== '-'));
     let visible = rows.filter(r => showFailed || !r.hidden);
     if (sideFilter !== 'all') visible = visible.filter(r => r.side === sideFilter);
     const cls = s => s.startsWith('Smooth') || s.startsWith('OK') ? 'OK' : s.startsWith('May lag') ? 'lag' : /Failed|HTTP/.test(s) ? 'fail' : '';
-    const controls = `<div class="bar"><button onclick="refresh(true)">Refresh</button>${sides.size > 1 ? `<button class="${sideFilter === 'all' ? 'tab on' : ''}" onclick="sideFilter='all';refresh()">All</button>${[...sides].map(s => `<button class="${sideFilter === s ? 'tab on' : ''}" onclick="sideFilter='${esc(s)}';refresh()">${esc(s)}</button>`).join('')}` : ''}<span class="spacer"></span>${isLive ? `<button class="${backupEnabled ? 'tab on' : ''}" onclick="toggleBackup()">Backup: ${backupEnabled ? 'on' : 'off'}</button>` : ''}</div>`;
+    const controls = `<div class="bar"><button onclick="refresh(true)">Refresh</button>${sides.size > 1 ? `<button class="${sideFilter === 'all' ? 'on' : ''}" onclick="sideFilter='all';refresh()">All</button>${[...sides].map(s => `<button class="${sideFilter === s ? 'on' : ''}" onclick="sideFilter='${esc(s)}';refresh()">${esc(s)}</button>`).join('')}` : ''}<span class="spacer"></span>${isLive ? `<button class="${backupEnabled ? 'on' : ''}" onclick="toggleBackup()">Backup ${backupEnabled ? 'on' : 'off'}</button>` : ''}</div>`;
     view.innerHTML = controls
-      + (visible.length ? visible.map(r => `<button class="row ${activeSourceIdx === r.i ? 'active' : ''}" onclick="play(${esc(JSON.stringify(query))}, ${r.i}, this, ${isLive})"><div class="t">${esc(r.name)}</div><div class="s"><span class="${cls(r.status)}">${esc(r.status)}</span> · ${esc(r.quality)}${r.side !== '-' ? ' · ' + esc(r.side) : ''}${r.detail ? ' · ' + esc(r.detail) : ''}</div></button>`).join('') : '<p class="muted">No sources found yet. Try again closer to start time.</p>')
-      + (hidden ? `<button onclick="showFailed=!showFailed;refresh()">${showFailed ? 'Hide' : 'Show'} ${hidden} failed</button>` : '');
+      + '<div class="list">'
+      + (visible.length ? visible.map((r, i) => `<button class="row ${activeSourceIdx === r.i ? 'active' : ''}" onclick="play(${esc(JSON.stringify(query))}, ${r.i}, this, ${isLive})"><span class="main-col"><span class="idx">${i + 1}</span><span class="t">${esc(r.name)}</span></span><span class="s"><span class="${cls(r.status)}">${esc(r.status)}</span> · ${esc(r.quality)}${r.side !== '-' ? ' · ' + esc(r.side) : ''}${r.detail ? ' · ' + esc(r.detail) : ''}</span></button>`).join('') : '<div class="empty">No sources found yet. Try again closer to start time.</div>')
+      + '</div>'
+      + (hidden ? `<button class="foot-btn" onclick="showFailed=!showFailed;refresh()">${showFailed ? 'Hide' : 'Show'} ${hidden} failed</button>` : '');
     if (rows.some(r => r.status === 'Checking')) timer = setTimeout(() => draw(false), 2000);
   };
   window.refresh = (force = false) => { clearTimeout(timer); draw(force); };
@@ -1448,7 +1561,7 @@ async function play(query, i, button, isLive = true) {
     if (Hls && Hls.isSupported()) { session.Hls = Hls; startHls(session); }
     else if (video.canPlayType('application/vnd.apple.mpegurl')) video.src = data.url;
     else { say('This browser cannot play HLS video.'); return; }
-    jumpLiveBtn.style.display = isLive ? 'inline-block' : 'none';
+    jumpLiveBtn.style.display = isLive ? 'inline-flex' : 'none';
     playerWrap.style.display = 'block';
     requestPlayback(session);
     scrollTo({top: 0, behavior: 'smooth'});
@@ -1530,14 +1643,22 @@ function moveFocus(key) {
   best.scrollIntoView({block: 'nearest', inline: 'nearest'});
 }
 addEventListener('keydown', event => {
+  const typing = event.target.tagName === 'INPUT' || event.target.tagName === 'TEXTAREA';
   const back = event.key === 'Escape' || event.key === 'GoBack' || event.keyCode === 461 || event.keyCode === 10009;
   if (back) {
     const button = document.getElementById('back');
     if (button && button.style.display !== 'none') { event.preventDefault(); history.back(); }
     return;
   }
+  if (!typing && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    if (event.key === '/') { event.preventDefault(); location.hash = '#/search'; return; }
+    if (event.key >= '1' && event.key <= '9') {
+      const rows = view.querySelectorAll('.row');
+      const target = rows[Number(event.key) - 1];
+      if (target) { event.preventDefault(); target.click(); return; }
+    }
+  }
   if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown' && event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-  const typing = event.target.tagName === 'INPUT' || event.target.tagName === 'TEXTAREA';
   if (typing && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) return;
   if (event.target === video && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) return;
   event.preventDefault();
