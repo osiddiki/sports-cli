@@ -15,7 +15,7 @@ class HostedShowsTests(unittest.TestCase):
         self.assertEqual(ep.show, 'جو بچے ہیں سنگ سمیٹ لو')
         self.assertEqual((ep.season, ep.number), (1, 7))
         self.assertEqual(ep.title, 'بغاوت')
-        self.assertEqual(ep.url, '/__cursor/assets/shows/all.the.love.our.hearts.carry.s01e07.1080p.mp4')
+        self.assertEqual(ep.url, '/__cursor/assets/shows/ep7/index.m3u8')
         self.assertEqual(ep.subtitles, '/__cursor/assets/shows/all.the.love.our.hearts.carry.s01e07.1080p.en.vtt')
         self.assertEqual(ep.label, 'جو بچے ہیں سنگ سمیٹ لو · S01E07 · بغاوت')
 
@@ -28,7 +28,7 @@ class HostedShowsTests(unittest.TestCase):
         self.assertEqual(channel.group, 'shows')
         self.assertEqual(len(channel.sources), 1)
         self.assertEqual(channel.sources[0].kind, 'asset')
-        self.assertEqual(channel.sources[0].url, '/__cursor/assets/shows/all.the.love.our.hearts.carry.s01e07.1080p.mp4')
+        self.assertEqual(channel.sources[0].url, '/__cursor/assets/shows/ep7/index.m3u8')
         self.assertEqual(channel.sources[0].subs, '/__cursor/assets/shows/all.the.love.our.hearts.carry.s01e07.1080p.en.vtt')
 
     def test_web_play_returns_asset_url_and_subtitles(self):
@@ -40,7 +40,7 @@ class HostedShowsTests(unittest.TestCase):
                 self.assertEqual(listed[0]['group'], 'shows')
                 name = listed[0]['name']
                 result = app_web.play({'channel': name, 'i': '0'})
-                self.assertEqual(result['url'], '/__cursor/assets/shows/all.the.love.our.hearts.carry.s01e07.1080p.mp4')
+                self.assertEqual(result['url'], '/__cursor/assets/shows/ep7/index.m3u8')
                 self.assertEqual(result['subtitles'], '/__cursor/assets/shows/all.the.love.our.hearts.carry.s01e07.1080p.en.vtt')
         finally:
             app_web.close()
