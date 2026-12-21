@@ -148,6 +148,18 @@ class PublicHostTests(unittest.TestCase):
         self.assertNotIn(b'Sign out', body)
         self.assertNotIn(b'password', body.lower())
 
+    def test_root_with_query_does_not_redirect_loop(self):
+        status, _headers, body = call(self.wsgi, 'GET', '/?ref=phone', self.https())
+        self.assertEqual(status, 200)
+        self.assertIn(b'Sports CLI', body)
+
+    def test_vercel_config_preserves_request_paths_for_wsgi_entrypoint(self):
+        root = os.path.dirname(os.path.dirname(__file__))
+        with open(os.path.join(root, 'vercel.json')) as handle:
+            config = json.load(handle)
+        self.assertNotIn('rewrites', config)
+        self.assertIn('sportscli/wsgi.py', config.get('functions', {}))
+
     def test_leagues_are_public(self):
         status, _headers, body = call(self.wsgi, 'GET', '/api/leagues', self.https())
         self.assertEqual(status, 200)

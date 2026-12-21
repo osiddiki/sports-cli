@@ -968,7 +968,7 @@ def start(config, host='0.0.0.0', port=PORT, *, behind_proxy=False, stateless=Fa
             if path == '/favicon.ico':
                 return self.reply(204, b'', 'image/x-icon')
             if public_host and path in ('/', '/login', f'/{token}', f'/{token}/'):
-                if path in ('/', f'/{token}/') and not parts.query:
+                if path in ('/', f'/{token}/'):
                     return self.serve_app(parts, '/' if path == '/' else f'/{token}/')
                 location = '/' + ('?' + parts.query if parts.query else '')
                 self.send_response(308)
