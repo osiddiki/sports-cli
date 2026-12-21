@@ -148,10 +148,35 @@ class PublicHostTests(unittest.TestCase):
         self.assertNotIn(b'Sign out', body)
         self.assertNotIn(b'password', body.lower())
 
+    def test_root_with_query_does_not_redirect_loop(self):
+        status, _headers, body = call(self.wsgi, 'GET', '/?ref=phone', self.https())
+        self.assertEqual(status, 200)
+        self.assertIn(b'Sports CLI', body)
+
+    def test_vercel_config_preserves_request_paths_for_wsgi_entrypoint(self):
+        root = os.path.dirname(os.path.dirname(__file__))
+        with open(os.path.join(root, 'vercel.json')) as handle:
+            config = json.load(handle)
+        self.assertNotIn('rewrites', config)
+        self.assertIn('sportscli/wsgi.py', config.get('functions', {}))
+
     def test_leagues_are_public(self):
         status, _headers, body = call(self.wsgi, 'GET', '/api/leagues', self.https())
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body)[0]['id'], 'nba')
+
+    def test_remote_screens_are_not_on_the_public_page(self):
+        for path in ('/api/app/view', '/api/app/key?k=Enter', '/api/app/exit',
+                     f'/{TOKEN}/api/app/view', f'/{TOKEN}/api/app/key?k=s'):
+            status, _headers, body = call(self.wsgi, 'GET', path, self.https())
+            self.assertEqual(status, 404, path)
+            self.assertNotIn(b'Settings', body)
+        names = {path for _method, path, _access, _kind in web.hosted_routes(TOKEN)}
+        self.assertNotIn('/api/app/view', names)
+        self.assertNotIn('/api/app/key', names)
+        self.assertNotIn('/api/app/exit', names)
+        with self.assertRaises(RuntimeError):
+            self.page.screen()
 
     def test_token_path_still_works(self):
         status, _headers, body = call(self.wsgi, 'GET', f'/{TOKEN}/api/leagues', self.https())
@@ -251,6 +276,89 @@ class WsgiEntryTests(unittest.TestCase):
         connection.close()
         self.assertEqual(leagues.status, 200)
         self.assertEqual(json.loads(payload)[0]['id'], 'nba')
+
+    def test_published_page_boots_without_database_url_or_secret(self):
+        hosteddb.reset()
+        wsgi._app = None
+        env = {'CURSOR_APP_ID': 'app-1', 'DATABASE_URL': '', 'SPORTS_WEB_SECRET': '',
+               'SPORTS_WEB_TOKEN': TOKEN}
+        try:
+            with mock.patch.dict(os.environ, env, clear=False):
+                status, _headers, body = call(wsgi.app, 'GET', '/', {
+                    'Host': 'sports.example', 'X-Forwarded-Proto': 'https',
+                })
+            self.assertEqual(status, 200)
+            self.assertIn(b'Sports CLI', body)
+            self.assertNotIn(b'not configured', body)
+        finally:
+            if wsgi._app is not None:
+                wsgi._app.web.close()
+            wsgi._app = None
+            hosteddb.reset()
+
+    def test_missing_psycopg_still_serves_when_database_url_is_set(self):
+        hosteddb.reset()
+        hosteddb._PSYCOPG = None
+        wsgi._app = None
+        env = {'CURSOR_APP_ID': 'app-1', 'DATABASE_URL': 'postgres://sports.example/db',
+               'SPORTS_WEB_SECRET': '', 'SPORTS_WEB_TOKEN': TOKEN}
+        try:
+            with mock.patch.dict(os.environ, env, clear=False), \
+                 mock.patch.object(hosteddb.subprocess, 'run', side_effect=OSError('no pip')) as install:
+                status, _headers, body = call(wsgi.app, 'GET', '/', {
+                    'Host': 'sports.example', 'X-Forwarded-Proto': 'https',
+                })
+            self.assertEqual(status, 200)
+            self.assertIn(b'Sports CLI', body)
+            install.assert_called()
+            args = install.call_args[0][0]
+            self.assertIn('pip', args)
+            self.assertTrue(any('psycopg' in str(part) for part in args))
+        finally:
+            if wsgi._app is not None:
+                wsgi._app.web.close()
+            wsgi._app = None
+            hosteddb.reset()
+
+    def test_ticket_secret_is_minted_and_reused_without_env(self):
+        hosteddb.reset()
+        hosteddb._MEMORY['meta'] = {}
+        first = hosteddb.proxy_secret()
+        second = hosteddb.proxy_secret()
+        self.assertGreaterEqual(len(first), 16)
+        self.assertEqual(first, second)
+        hosteddb.reset()
+
+    def test_ticket_secret_is_stored_in_postgres_when_connected(self):
+        class Conn:
+            def __init__(self):
+                self.meta = {}
+                self.rows = []
+
+            def execute(self, sql, params=None):
+                text = ' '.join(sql.split()).lower()
+                if 'select value from sports_meta' in text:
+                    value = self.meta.get('proxy_secret')
+                    self.rows = [(value,)] if value else []
+                elif 'insert into sports_meta' in text:
+                    self.meta.setdefault('proxy_secret', params[0])
+                    self.rows = []
+                else:
+                    self.rows = []
+                return self
+
+            def fetchone(self):
+                return self.rows[0] if self.rows else None
+
+        hosteddb.reset()
+        conn = Conn()
+        with mock.patch.object(hosteddb, '_pool', return_value=conn):
+            first = hosteddb.proxy_secret()
+            second = hosteddb.proxy_secret()
+        self.assertGreaterEqual(len(first), 16)
+        self.assertEqual(first, second)
+        self.assertEqual(conn.meta['proxy_secret'], first)
+        hosteddb.reset()
 
 
 if __name__ == '__main__':

@@ -694,7 +694,7 @@ def streamfree_wraps_segments(url, manifest, headers):
 
 def addon_base(manifest):
     manifest = manifest.strip().replace('stremio://', 'https://', 1)
-    if not safe_url(manifest):
+    if not providers.public_url(manifest, require_dns=True):
         raise ValueError('Enter a valid HTTP(S) manifest URL')
     parts = urllib.parse.urlsplit(manifest)
     if not parts.path.endswith('/manifest.json') or parts.query or parts.fragment:
@@ -704,7 +704,7 @@ def addon_base(manifest):
 
 def addon_feeds(manifest, game):
     base = addon_base(manifest)
-    meta = request(manifest.replace('stremio://', 'https://', 1))
+    meta = providers.fetch_json(manifest.replace('stremio://', 'https://', 1))
     catalogs = meta.get('catalogs', [])
     # Only query the selected sport and generic sports catalogs.
     pattern = re.escape(game.category) + r'|sports.*today|sports.*live|live.*sport'
@@ -715,7 +715,7 @@ def addon_feeds(manifest, game):
     wanted = [(str(cat.get('type', '')), str(cat.get('id', ''))) for cat in candidates[:4]]
     wanted = [(typ, ident) for typ, ident in wanted if re.fullmatch(r'[\w.-]+', typ) and re.fullmatch(r'[\w.-]+', ident)]
     def catalog(pair):
-        try: return request(f'{base}/catalog/{pair[0]}/{pair[1]}.json')
+        try: return providers.fetch_json(f'{base}/catalog/{pair[0]}/{pair[1]}.json')
         except (OSError, ValueError): return {}
     with concurrent.futures.ThreadPoolExecutor(max(1, len(wanted))) as pool: answers = list(pool.map(catalog, wanted))
     for (typ, ident), data in zip(wanted, answers):
@@ -730,7 +730,7 @@ def addon_feeds(manifest, game):
     if not ident:
         return []
     url = f'{base}/stream/{typ}/{urllib.parse.quote(ident, safe=":")}.json'
-    data = request(url, timeout=20)
+    data = providers.fetch_json(url, timeout=20)
     out = []
     for s in data.get('streams', []):
         label = ' '.join(str(s.get(k, '')).replace('\n', ' ') for k in ('name', 'title', 'description')).strip()
@@ -741,7 +741,7 @@ def addon_feeds(manifest, game):
         headers = (hints.get('proxyHeaders') or {}).get('request') or {}
         if not isinstance(headers, dict):
             headers = {}
-        if safe_url(url):
+        if providers.public_url(url, any_port=True, require_dns=True):
             out.append(Feed('Add-on', label or 'Stream', feed_side(label), url, 'direct', headers, 'media link from add-on; availability not yet checked'))
     return out
 
