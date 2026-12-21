@@ -24,7 +24,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from . import providers, relay, grading, checks, replays, smart_search, players, ad_mute, ai_ad_mute, breaks, tv, timeline
+from . import ppv, providers, relay, grading, checks, replays, smart_search, players, ad_mute, ai_ad_mute, breaks, tv, timeline
 from zoneinfo import ZoneInfo
 from dataclasses import dataclass, field, replace
 
@@ -1262,6 +1262,8 @@ class App:
         return record
 
     def ppv_ready(self):
+        if ppv.available():
+            return True
         directory = self.config.get('resolver_dir') or os.environ.get('NBA_RESOLVER_DIR', '') or str(pathlib.Path(__file__).resolve().parent.parent / 'resolver')
         entry = pathlib.Path(directory).expanduser() / 'src/server.js'
         return entry.is_file() and (entry.parent.parent / 'node_modules').is_dir() and bool(working_node())
@@ -2573,6 +2575,12 @@ class App:
                 check_playlist(url)
                 return url, {}
         if feed.kind == 'ppv':
+            if ppv.available():
+                url, headers = ppv.resolve_embed(feed.url, timeout=15)
+                sample = ppv.fetch(url, headers, timeout=15, limit=256 * 1024)
+                if sample.lstrip()[:7] != b'#EXTM3U':
+                    raise RuntimeError('PPV playlist is unavailable')
+                return url, headers
             self.ensure_helper()
             with self.ppv_lock:
                 data = request(RESOLVER + '/api/embed', data={'iframe':feed.url}, timeout=35)

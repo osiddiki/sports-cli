@@ -36,7 +36,7 @@ from collections import OrderedDict
 from http import HTTPStatus
 from typing import NamedTuple
 
-from . import app, hosteddb, providers, relay, remote, replays, smart_search, tv, webauth
+from . import app, hosteddb, ppv, providers, relay, remote, replays, smart_search, tv, webauth
 
 PORT = 8765
 MIN_VISIBLE = 5
@@ -617,6 +617,12 @@ class Web:
             if data.lstrip()[:7] == b'#EXTM3U':
                 return self.rewrite(data.decode('utf8', 'replace'), url, headers, allow_local=True), 'application/vnd.apple.mpegurl'
             try: return relay.unwrap_segment(data), 'video/mp2t'
+            except ValueError: return data, 'application/octet-stream'
+        if ppv.available() and ppv.is_ppv_headers(headers):
+            data = ppv.fetch(url, headers, timeout=20)
+            if data.lstrip()[:7] == b'#EXTM3U':
+                return self.rewrite(data.decode('utf8', 'replace'), url, headers), 'application/vnd.apple.mpegurl'
+            try: return ppv.unwrap_segment(data), 'video/mp2t'
             except ValueError: return data, 'application/octet-stream'
         data = relay._download(url, headers=headers, timeout=20)
         if data.lstrip()[:7] == b'#EXTM3U':
