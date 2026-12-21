@@ -8,7 +8,7 @@ import urllib.request
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple, Optional
 
-from . import providers
+from . import providers, shows
 
 class Playlist(NamedTuple):
     provider: str
@@ -68,9 +68,10 @@ class Source:
     provider: str
     label: str
     url: str
-    kind: str                      # 'direct' plays as is; 'candidate' is a player page resolved on selection
+    kind: str                      # 'direct' plays as is; 'candidate' is a player page; 'file'/'asset' is an episode
     headers: tuple = ()            # (name, value) pairs required by the stream
     referer: str = ''
+    subs: str = ''                 # subtitle path or hosted asset URL kept beside an episode
 
 
 @dataclass
@@ -78,6 +79,7 @@ class Channel:
     name: str
     sources: list = field(default_factory=list)
     featured: bool = False
+    group: str = 'live'            # 'shows' for episodes, 'live' for live channels
 
 
 @functools.lru_cache(maxsize=32768)
@@ -129,8 +131,37 @@ def fetch_text(url, timeout=15):
     return data.decode('utf-8', 'replace')
 
 
+def show_channels():
+    """Episodes kept on disk or declared in hosted assets, listed at the top of Live TV."""
+    found = []
+    seen = set()
+    for show in shows.catalog():
+        for episode in show.sorted:
+            seen.add((episode.show.casefold(), episode.season, episode.number))
+            label = 'episode, English subtitles' if episode.subtitle else 'episode'
+            found.append(Channel(
+                episode.label,
+                [Source('shows', label, str(episode.path), 'file', subs=str(episode.subtitle or ''))],
+                featured=True,
+                group='shows',
+            ))
+    for episode in shows.hosted_episodes():
+        key_id = (episode.show.casefold(), episode.season, episode.number)
+        if key_id in seen:
+            continue
+        seen.add(key_id)
+        label = 'episode, English subtitles' if episode.subtitles else 'episode'
+        found.append(Channel(
+            episode.label,
+            [Source('shows', label, episode.url, 'asset', subs=episode.subtitles)],
+            featured=True,
+            group='shows',
+        ))
+    return found
+
+
 def directory():
-    """Return (channels, errors); featured channels first, then everything else by name."""
+    """Return (channels, errors); shows and featured channels first, then everything else by name."""
     def playlist(entry): return iptv_channels(fetch_text(entry.url), entry.provider, entry.only, entry.groups)
     found, errors = [], []
     with concurrent.futures.ThreadPoolExecutor(len(PLAYLISTS)) as pool:
@@ -138,7 +169,7 @@ def directory():
         for name, future in jobs:
             try: found.extend(future.result())
             except Exception as exc: errors.append(f'{name}: {type(exc).__name__}')  # noqa: BLE001
-    return group(found), errors
+    return show_channels() + group(found), errors
 
 
 def group(found):

@@ -425,7 +425,8 @@ class Web:
         return channels
 
     def channel_list(self):
-        return [{'name': channel.name, 'featured': channel.featured, 'count': len(channel.sources)}
+        return [{'name': channel.name, 'featured': channel.featured, 'group': channel.group,
+                 'count': len(channel.sources)}
                 for channel in self.directory()]
 
     def listing(self, query):
@@ -441,9 +442,15 @@ class Web:
         if name.startswith('c:'):
             channel = next((item for item in self.directory() if item.name == query['channel']), None)
             if channel is None: raise KeyError('channel not found; reload the channel list')
-            feeds = [app.Feed(source.provider, source.label, url=source.url, kind=source.kind,
-                              headers=dict(source.headers), metadata={'referer': source.referer} if source.referer else {})
-                     for source in channel.sources]
+            if channel.group == 'shows':
+                live = False
+            feeds = []
+            for source in channel.sources:
+                metadata = {'referer': source.referer} if source.referer else {}
+                if source.kind == 'asset':
+                    metadata['subtitle'] = source.subs or ''
+                feeds.append(app.Feed(source.provider, source.label, url=source.url, kind=source.kind,
+                                      headers=dict(source.headers), metadata=metadata))
         elif name.startswith('r:'):
             live = False
             game = self._lookup_replay(query['replay'])
@@ -498,6 +505,9 @@ class Web:
         found = self.listing(query)
         index = int(query['i'])
         feed = found.feeds[index]
+        if feed.kind == 'asset':
+            options = app.mpv_command('', cache=self.player.cache)[1:-2]
+            return {'url': feed.url, 'note': '', 'mpv': options, 'subtitles': feed.metadata.get('subtitle', '')}
         use_backup = found.live and query.get('backup') != '0' and not self.stateless
         backups = self.backups(found, index) if use_backup else []
         pool = concurrent.futures.ThreadPoolExecutor(len(backups)) if backups else None
@@ -1471,9 +1481,13 @@ async function tvList() {
     const words = q.value.toLowerCase().split(/\s+/).filter(Boolean);
     const hits = channels.filter(c => words.every(w => c.name.toLowerCase().includes(w)));
     const shown = words.length ? hits.slice(0, 200) : hits.filter(c => c.featured).concat(hits.filter(c => !c.featured).slice(0, 60));
+    const series = shown.filter(c => c.group === 'shows'), live = shown.filter(c => c.group !== 'shows');
+    const row = (c, i) => `<a class="row" href="#/channel/${encodeURIComponent(c.name)}"><span class="main-col"><span class="idx">${i + 1}</span><span class="t">${esc(c.name)}</span></span><span class="s">${c.group === 'shows' ? (c.count === 1 ? 'episode' : c.count + ' episodes') : c.count + ' src'}</span></a>`;
+    let html = '';
+    if (series.length) html += '<div class="sec">TV Shows</div>' + series.map((c, i) => row(c, i)).join('');
+    if (live.length) html += (series.length ? '<div class="sec">Live TV</div>' : '') + live.map((c, i) => row(c, series.length + i)).join('');
     box.innerHTML = shown.length
-      ? shown.map((c, i) => `<a class="row" href="#/channel/${encodeURIComponent(c.name)}"><span class="main-col"><span class="idx">${i + 1}</span><span class="t">${esc(c.name)}</span></span><span class="s">${c.count} src</span></a>`).join('')
-        + (hits.length > shown.length ? `<div class="empty">Showing ${shown.length} of ${hits.length} channels. Type to filter.</div>` : '')
+      ? html + (hits.length > shown.length ? `<div class="empty">Showing ${shown.length} of ${hits.length} channels. Type to filter.</div>` : '')
       : '<div class="empty">No matching channels.</div>';
   };
   q.oninput = draw; draw();
@@ -1565,10 +1579,23 @@ async function play(query, i, button, isLive = true) {
     if (playback !== session) return;
     session.url = data.url;
     session.note = data.note;
-    if (Hls && Hls.isSupported()) { session.Hls = Hls; startHls(session); }
+    const progressive = /\.(mp4|m4v|webm|mkv)([?#]|$)/i.test(data.url);
+    if (data.subtitles) {
+      let track = video.querySelector ? video.querySelector('track') : null;
+      if (!track && video.appendChild) {
+        track = document.createElement('track');
+        track.kind = 'subtitles'; track.label = 'English'; track.srclang = 'en'; track.default = true;
+        video.appendChild(track);
+      }
+      if (track) track.src = data.subtitles;
+    } else if (video.querySelectorAll) {
+      video.querySelectorAll('track').forEach(t => t.remove());
+    }
+    if (progressive) { video.src = data.url; }
+    else if (Hls && Hls.isSupported()) { session.Hls = Hls; startHls(session); }
     else if (video.canPlayType('application/vnd.apple.mpegurl')) video.src = data.url;
     else { say('This browser cannot play HLS video.'); return; }
-    jumpLiveBtn.style.display = isLive ? 'inline-flex' : 'none';
+    jumpLiveBtn.style.display = (isLive && !progressive) ? 'inline-flex' : 'none';
     playerWrap.style.display = 'block';
     requestPlayback(session);
     scrollTo({top: 0, behavior: 'smooth'});
