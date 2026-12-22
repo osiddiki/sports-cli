@@ -36,7 +36,7 @@ from collections import OrderedDict
 from http import HTTPStatus
 from typing import NamedTuple
 
-from . import app, checks, hosteddb, ppv, providers, relay, remote, replays, smart_search, tv, webauth
+from . import app, checks, hosteddb, ppv, providers, relay, remote, replays, smart_search, telemetry, tv, webauth
 
 PORT = 8765
 MIN_VISIBLE = 5
@@ -101,6 +101,8 @@ def password_routes(token):
         Route('GET', f'/{token}/p/', SESSION, 'prefix'),
     ]
     routes.extend(Route('GET', f'/{token}/{api.name}', api.access, 'exact') for api in _API)
+    routes.append(Route('GET', f'/{token}/api/telemetry', SESSION, 'exact'))
+    routes.append(Route('POST', f'/{token}/api/telemetry', SESSION, 'exact'))
     return routes
 
 
@@ -119,6 +121,8 @@ def hosted_routes(token):
             Route('GET', f'{prefix}/p/', PUBLIC, 'prefix'),
         ])
         routes.extend(Route('GET', f'{prefix}/{api.name}', PUBLIC, 'exact') for api in _HOSTED_API)
+        routes.append(Route('GET', f'{prefix}/api/telemetry', PUBLIC, 'exact'))
+        routes.append(Route('POST', f'{prefix}/api/telemetry', PUBLIC, 'exact'))
     return routes
 
 
@@ -284,6 +288,34 @@ class Web:
         self.team_index = None
         self.checks = concurrent.futures.ThreadPoolExecutor(6)
         self.remote = None
+        self.telemetry_lock = threading.Lock()
+        self.telemetry_limiter = telemetry.RateLimiter(max_events=10, window_seconds=10.0)
+
+    def _telemetry_store(self):
+        return self.store if self.store is not None and hasattr(self.store, 'record_telemetry') else hosteddb
+
+    def _record_server_telemetry(self, event, *, provider=None, kind=None, quality=None,
+                                 source_hash=None, label=None, data=None):
+        """Record a bounded server-side proxy/play anomaly without raw URLs or tokens."""
+        with self.telemetry_lock:
+            if not self.telemetry_limiter.allow():
+                return
+        cleaned = telemetry.sanitize_event({
+            'session_id': 'server-proxy',
+            'event': event,
+            'provider': provider,
+            'kind': kind,
+            'quality': quality,
+            'source_hash': source_hash,
+            'label': label,
+            'data': data or {},
+        }, source='server')
+        if cleaned is None:
+            return
+        try:
+            self._telemetry_store().record_telemetry([cleaned])
+        except Exception:
+            pass
 
     def _remember_game(self, league, game):
         with self.lock:
@@ -564,13 +596,18 @@ class Web:
         found = self.listing(query)
         index = int(query['i'])
         feed = found.feeds[index]
+        s_hash = telemetry.source_hash(feed.url)
+        quality = str(app.listed_height(feed) or '') + 'p' if app.listed_height(feed) else ''
+        meta = {'provider': feed.source, 'kind': feed.kind, 'quality': quality, 'source_hash': s_hash}
         if feed.kind == 'asset':
             options = app.mpv_command('', cache=self.player.cache)[1:-2]
-            return {'url': feed.url, 'note': '', 'mpv': options, 'subtitles': feed.metadata.get('subtitle', '')}
+            return {'url': feed.url, 'note': '', 'mpv': options,
+                    'subtitles': feed.metadata.get('subtitle', ''), 'meta': meta}
         use_backup = found.live and query.get('backup') != '0' and not self.stateless
         backups = self.backups(found, index) if use_backup else []
         pool = concurrent.futures.ThreadPoolExecutor(len(backups)) if backups else None
         pending = [(pool.submit(self.player.resolve_feed, found.feeds[i]), found.feeds[i]) for i in backups] if pool else []
+        started = time.monotonic()
         try:
             url, headers = self.player.resolve_feed(feed)
             if self.stateless and not providers.public_url(url, any_port=True, require_dns=True):
@@ -582,13 +619,18 @@ class Web:
                     url, headers, pending, primary_height=primary_height, backup_heights=backup_heights)
         except Exception as exc:
             found.checks[index] = ('Failed', None, None)
+            self._record_server_telemetry(
+                'play_server_error',
+                provider=feed.source, kind=feed.kind, quality=quality, source_hash=s_hash,
+                data={'reason': str(exc) or type(exc).__name__,
+                      'elapsed_ms': int((time.monotonic() - started) * 1000)})
             raise RuntimeError(f'Source unavailable: {exc}') from exc
         finally:
             if pool: pool.shutdown(wait=False, cancel_futures=True)
         note = self.player.stream_notes.pop(url, '').strip()
         # The terminal front end starts mpv itself; give it the same cache, retry and stall options as the app.
         options = app.mpv_command('', cache=self.player.cache)[1:-2]
-        return {'url': self.register(url, headers, '.m3u8', allow_local=True), 'note': note, 'mpv': options}
+        return {'url': self.register(url, headers, '.m3u8', allow_local=True), 'note': note, 'mpv': options, 'meta': meta}
 
     def backups(self, found, index):
         """Up to two other working sources for the same broadcast side, never mixing home and away."""
@@ -675,6 +717,8 @@ class Web:
                 if not target: raise KeyError('stream expired; choose the source again')
                 self.proxied.move_to_end(key)
             url, headers = target
+        s_hash = telemetry.source_hash(url)
+        started = time.monotonic()
         local = self._local_relay(url)
         if local is not None:
             data, kind = local.get(url[len(local.base):])
@@ -682,13 +726,33 @@ class Web:
                 return self.rewrite(data.decode('utf8', 'replace'), url, headers, allow_local=True), 'application/vnd.apple.mpegurl'
             return data, kind
         if self._ppv_resolver(url):
-            data = self._fetch_ppv(url, headers)
+            try:
+                data = self._fetch_ppv(url, headers)
+            except Exception as exc:
+                self._record_server_telemetry(
+                    'proxy_error', provider='ppv-resolver', kind='ppv', source_hash=s_hash,
+                    data={'reason': str(exc) or type(exc).__name__,
+                          'elapsed_ms': int((time.monotonic() - started) * 1000)})
+                raise
             if data.lstrip()[:7] == b'#EXTM3U':
                 return self.rewrite(data.decode('utf8', 'replace'), url, headers, allow_local=True), 'application/vnd.apple.mpegurl'
             try: return relay.unwrap_segment(data), 'video/mp2t'
             except ValueError: return data, 'application/octet-stream'
         if ppv.available() and ppv.is_ppv_headers(headers):
-            data = ppv.fetch(url, headers, timeout=20)
+            try:
+                data = ppv.fetch(url, headers, timeout=20)
+            except urllib.error.HTTPError as exc:
+                self._record_server_telemetry(
+                    'proxy_error', provider='ppv', kind='ppv', source_hash=s_hash,
+                    data={'http_status': exc.code, 'reason': f'HTTP {exc.code}',
+                          'elapsed_ms': int((time.monotonic() - started) * 1000)})
+                raise
+            except Exception as exc:
+                self._record_server_telemetry(
+                    'proxy_error', provider='ppv', kind='ppv', source_hash=s_hash,
+                    data={'reason': str(exc) or type(exc).__name__,
+                          'elapsed_ms': int((time.monotonic() - started) * 1000)})
+                raise
             if data.lstrip()[:7] == b'#EXTM3U':
                 return self.rewrite(data.decode('utf8', 'replace'), url, headers), 'application/vnd.apple.mpegurl'
             try: return ppv.unwrap_segment(data), 'video/mp2t'
@@ -697,9 +761,32 @@ class Web:
             data = relay._download(url, headers=headers, timeout=20)
         except urllib.error.HTTPError as exc:
             if exc.code in (403, 429, 503) and ppv.available():
-                data = ppv.fetch(url, headers, timeout=20)
+                try:
+                    data = ppv.fetch(url, headers, timeout=20)
+                except Exception as fb_exc:
+                    self._record_server_telemetry(
+                        'proxy_fallback', provider='upstream', kind='direct', source_hash=s_hash,
+                        data={'http_status': exc.code, 'tls_fallback': True, 'tls_fallback_ok': False,
+                              'reason': str(fb_exc) or type(fb_exc).__name__,
+                              'elapsed_ms': int((time.monotonic() - started) * 1000)})
+                    raise
+                self._record_server_telemetry(
+                    'proxy_fallback', provider='upstream', kind='direct', source_hash=s_hash,
+                    data={'http_status': exc.code, 'tls_fallback': True, 'tls_fallback_ok': True,
+                          'elapsed_ms': int((time.monotonic() - started) * 1000)})
             else:
+                if exc.code in (401, 403, 404, 429) or exc.code >= 500:
+                    self._record_server_telemetry(
+                        'proxy_error', provider='upstream', kind='direct', source_hash=s_hash,
+                        data={'http_status': exc.code, 'reason': f'HTTP {exc.code}',
+                              'elapsed_ms': int((time.monotonic() - started) * 1000)})
                 raise
+        except Exception as exc:
+            self._record_server_telemetry(
+                'proxy_error', provider='upstream', kind='direct', source_hash=s_hash,
+                data={'reason': str(exc) or type(exc).__name__,
+                      'elapsed_ms': int((time.monotonic() - started) * 1000)})
+            raise
         if data.lstrip()[:7] == b'#EXTM3U':
             return self.rewrite(data.decode('utf8', 'replace'), url, headers), 'application/vnd.apple.mpegurl'
         try: return ppv.unwrap_segment(data), 'video/mp2t'
@@ -918,6 +1005,38 @@ def start(config, host='0.0.0.0', port=PORT, *, behind_proxy=False, stateless=Fa
                 self.reply(400, b'Bad request', 'text/plain'); return None
             return dict(urllib.parse.parse_qsl(body.decode('utf-8', 'replace'), keep_blank_values=True))
 
+        def read_json_body(self, max_bytes):
+            lengths = self.headers.get_all('Content-Length') or ['']
+            text = lengths[0]
+            length = int(text) if len(lengths) == 1 and text.isascii() and text.isdigit() and len(text) < 9 else -1
+            framed = getattr(self, '_framed', False)
+            if 'Transfer-Encoding' in self.headers and not framed:
+                self.close_connection = True
+                self.reply(400, b'Bad request', 'text/plain'); return None
+            if length < 0 and framed:
+                try: body = self.rfile.read(max_bytes + 1)
+                except OSError: body = b''
+                if len(body) > max_bytes:
+                    self.reply(413, json.dumps({'error': 'payload too large'}).encode(), 'application/json'); return None
+            elif length > max_bytes:
+                self.close_connection = True
+                self.reply(413, json.dumps({'error': 'payload too large'}).encode(), 'application/json'); return None
+            elif length < 0:
+                self.close_connection = True
+                self.reply(400, json.dumps({'error': 'bad content length'}).encode(), 'application/json'); return None
+            else:
+                self.connection.settimeout(10)
+                try: body = self.rfile.read(length)
+                except OSError: body = b''
+                finally: self.connection.settimeout(None)
+                if len(body) != length:
+                    self.close_connection = True
+                    self.reply(400, json.dumps({'error': 'incomplete body'}).encode(), 'application/json'); return None
+            try:
+                return json.loads(body.decode('utf-8'))
+            except (UnicodeDecodeError, ValueError):
+                self.reply(400, json.dumps({'error': 'invalid json'}).encode(), 'application/json'); return None
+
         def same_origin(self):
             origins = self.headers.get_all('Origin') or []
             return len(origins) == 1 and origins[0] == 'https://' + (self.headers.get('Host') or '!')
@@ -957,16 +1076,17 @@ def start(config, host='0.0.0.0', port=PORT, *, behind_proxy=False, stateless=Fa
                 self.close_connection = True
                 if method == 'POST': return self.reply(404, b'Not found', 'text/plain')
                 return self.reply(400, b'Bad request', 'text/plain')
+            access = route_access(method, path, token, public_host=public_host)
             if method == 'POST' and public_host:
                 if not csrf_ok(self.headers):
                     self.close_connection = True
                     return self.reply(403, b'Forbidden', 'text/plain')
+                if access is None:
+                    self.close_connection = True
+                    return self.reply(404, b'Not found', 'text/plain')
+            if not gated and not public_host and method == 'POST' and access is None:
                 self.close_connection = True
                 return self.reply(404, b'Not found', 'text/plain')
-            if not gated and method == 'POST':
-                self.close_connection = True
-                return self.reply(404, b'Not found', 'text/plain')
-            access = route_access(method, path, token, public_host=public_host)
             if not gated and not public_host and path in ('/', '/login', '/logout'):
                 access = None
             if gated and method == 'POST':
@@ -1037,6 +1157,45 @@ def start(config, host='0.0.0.0', port=PORT, *, behind_proxy=False, stateless=Fa
             if self.close_connection: self.send_header('Connection', 'close')
             self.end_headers(); self.wfile.write(body)
 
+        def serve_telemetry_post(self):
+            payload = self.read_json_body(telemetry.MAX_BODY_BYTES)
+            if payload is None:
+                return
+            events, err = telemetry.parse_batch(payload)
+            if err is not None:
+                return self.reply(400, json.dumps({'error': err}).encode(), 'application/json')
+            accepted = 0
+            if events:
+                try:
+                    accepted = web._telemetry_store().record_telemetry(events)
+                except Exception:
+                    accepted = 0
+            return self.reply(202, json.dumps({'accepted': accepted}).encode(), 'application/json')
+
+        def serve_telemetry_get(self, query):
+            ok, status = telemetry.check_telemetry_token(self.headers)
+            if not ok:
+                msg = b'Not found' if status == 404 else b'Forbidden'
+                return self.reply(status, msg, 'text/plain')
+            try:
+                hours = max(1, min(168, int(query.get('hours', '24'))))
+            except (ValueError, TypeError):
+                hours = 24
+            try:
+                limit = max(1, min(1000, int(query.get('limit', '200'))))
+            except (ValueError, TypeError):
+                limit = 200
+            event = (query.get('event') or '').strip() or None
+            if event is not None and event not in telemetry.ALLOWED_EVENTS:
+                event = None
+            session_id = (query.get('session_id') or '').strip() or None
+            if session_id is not None and telemetry.SESSION_ID_RE.fullmatch(session_id) is None:
+                session_id = None
+            store = web._telemetry_store()
+            summary = store.telemetry_summary(hours=hours)
+            events = store.query_telemetry(hours=hours, event=event, session_id=session_id, limit=limit)
+            return self.reply(200, json.dumps({'summary': summary, 'events': events}).encode(), 'application/json')
+
         def serve(self, method, parts):
             path = parts.path
             prefix = '/' if public_host and not path.startswith(f'/{token}/') and path != f'/{token}' else f'/{token}/'
@@ -1044,6 +1203,8 @@ def start(config, host='0.0.0.0', port=PORT, *, behind_proxy=False, stateless=Fa
                 return self.serve_logout()
             if method == 'POST' and path == '/login':
                 return self.serve_login()
+            if method == 'POST' and path[len(prefix):] == 'api/telemetry':
+                return self.serve_telemetry_post()
             if method == 'POST':
                 return self.reply(404, b'Not found', 'text/plain')
             if path == '/favicon.ico':
@@ -1084,6 +1245,8 @@ def start(config, host='0.0.0.0', port=PORT, *, behind_proxy=False, stateless=Fa
                 if path.startswith('p/'):
                     body, kind = web.proxy(path[2:].split('.')[0])
                     return self.reply(200, body, kind)
+                if path == 'api/telemetry':
+                    return self.serve_telemetry_get(query)
                 handler = (_HOSTED_HANDLERS if public_host else _API_HANDLERS).get(path)
                 if handler is None: return self.reply(404, b'Not found', 'text/plain')
                 self.reply(200, json.dumps(handler(web, query)).encode(), 'application/json', compress=path in COMPRESSIBLE_ROUTES)
@@ -1380,6 +1543,127 @@ function writePreference(key, value) {
 let backupEnabled = readPreference('backup') !== '0';
 let playback = null, activeSourceIdx = null;
 const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function tUuid() {
+  try { if (window.crypto && crypto.randomUUID) return crypto.randomUUID(); } catch (e) {}
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+    const r = Math.random() * 16 | 0;
+    return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+  });
+}
+function tBrowserBucket() {
+  const ua = (navigator && navigator.userAgent) || '';
+  if (/iPhone|iPad|iPod/.test(ua)) return 'ios-safari';
+  if (/Android/.test(ua) && /Chrome\//.test(ua)) return 'android-chrome';
+  if (/Firefox\//.test(ua)) return 'desktop-firefox';
+  if (/Chrome\//.test(ua) && !/Edg\//.test(ua)) return 'desktop-chrome';
+  if (/Safari\//.test(ua) && !/Chrome|Chromium|Android/.test(ua)) return 'desktop-safari';
+  return 'other';
+}
+function tNetInfo() {
+  const info = {online: navigator.onLine !== false};
+  try {
+    const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (conn) {
+      if (conn.effectiveType) info.net_type = conn.effectiveType;
+      if (typeof conn.downlink === 'number' && isFinite(conn.downlink)) info.downlink_mbps = conn.downlink;
+      if (typeof conn.rtt === 'number' && isFinite(conn.rtt)) info.rtt_ms = Math.round(conn.rtt);
+      if (typeof conn.saveData === 'boolean') info.save_data = conn.saveData;
+    }
+  } catch (e) {}
+  return info;
+}
+function tBufferedAhead() {
+  try {
+    const cur = video.currentTime || 0;
+    const b = video.buffered;
+    if (!b || !b.length) return 0;
+    for (let k = 0; k < b.length; k++) {
+      if (b.start(k) <= cur + 0.5 && b.end(k) >= cur) {
+        return Math.max(0, Math.round((b.end(k) - cur) * 100) / 100);
+      }
+    }
+  } catch (e) {}
+  return 0;
+}
+const tSessionId = tUuid();
+const tBrowser = tBrowserBucket();
+let tQueue = [], tFlushTimer = null, tLastNetKey = '';
+function tFlush(useBeacon) {
+  try {
+    if (!tQueue.length) return;
+    const batch = tQueue.splice(0, 30);
+    const body = JSON.stringify({session_id: tSessionId, browser: tBrowser, net: tNetInfo(), events: batch});
+    if (useBeacon && navigator.sendBeacon) {
+      const blob = new Blob([body], {type: 'application/json'});
+      if (navigator.sendBeacon('api/telemetry', blob)) return;
+    }
+    if (window.fetch) {
+      fetch('api/telemetry', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: body,
+        keepalive: !!useBeacon,
+        credentials: 'same-origin'
+      }).catch(() => {});
+    }
+  } catch (e) {}
+}
+function tEnsureFlushLoop() {
+  if (!tFlushTimer && typeof setInterval === 'function' && (window.fetch || (navigator && navigator.sendBeacon))) {
+    tFlushTimer = setInterval(() => tFlush(false), 15000);
+  }
+}
+function tEmit(event, extra, immediate) {
+  try {
+    const net = tNetInfo();
+    const item = Object.assign({event: event, net_type: net.net_type, downlink_mbps: net.downlink_mbps,
+      rtt_ms: net.rtt_ms, save_data: net.save_data, online: net.online}, extra || {});
+    if (tQueue.length >= 60) tQueue.shift();
+    tQueue.push(item);
+    if (immediate) tFlush(false);
+    else tEnsureFlushLoop();
+  } catch (e) {}
+}
+function tEmitNetChange() {
+  try {
+    const net = tNetInfo();
+    const key = [net.online, net.net_type || '', net.downlink_mbps, net.rtt_ms].join('|');
+    if (key === tLastNetKey) return;
+    tLastNetKey = key;
+    tEmit('network_change', {data: {}}, !net.online);
+  } catch (e) {}
+}
+function tEmitSummary(session, useBeacon) {
+  if (!session || session.summarySent) return;
+  session.summarySent = true;
+  const watchS = session.openedAt ? Math.max(0, Math.round((Date.now() - session.openedAt) / 100) / 10) : 0;
+  const avgKbps = session.kbpsCount ? Math.round(session.kbpsSum / session.kbpsCount) : undefined;
+  const minKbps = session.minKbps != null ? Math.round(session.minKbps) : undefined;
+  tEmit('session_summary', {
+    provider: session.provider, kind: session.kind, quality: session.quality,
+    source_hash: session.sourceHash, label: session.gameLabel,
+    data: {
+      watch_s: watchS,
+      stall_count: session.stallCount || 0,
+      stall_ms: Math.round(session.stallTotalMs || 0),
+      avg_kbps: avgKbps,
+      min_kbps: minKbps,
+      failover_count: session.failoverCount || 0,
+      source_index: session.sourceIdx
+    }
+  }, !useBeacon);
+  if (useBeacon) tFlush(true);
+}
+try {
+  window.addEventListener('online', tEmitNetChange);
+  window.addEventListener('offline', tEmitNetChange);
+  const tConn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+  if (tConn && tConn.addEventListener) tConn.addEventListener('change', tEmitNetChange);
+  window.addEventListener('pagehide', () => {
+    if (playback) tEmitSummary(playback, true);
+    else tFlush(true);
+  });
+} catch (e) {}
 function leagueLabel(l) {
   return SHORT_LEAGUE[l.id] || l.name.replace(/^Soccer:\s*/, '');
 }
@@ -1421,6 +1705,7 @@ function stopWatchdog() {
 function stop() {
   stopWatchdog();
   cancelRetry(playback);
+  if (playback && playback.openedAt) tEmitSummary(playback, false);
   playback = null;
   activeSourceIdx = null;
   clearHls();
@@ -1484,8 +1769,19 @@ function failoverPlayback(session, reason) {
     const next = nextFallbackSource(activeSourceIdx);
     if (next) {
       autoFailovers++;
+      session.failoverCount = (session.failoverCount || 0) + 1;
+      const fromIdx = activeSourceIdx;
       const badRow = currentRows.find(r => r.i === activeSourceIdx);
       if (badRow) { badRow.failed = true; badRow.ok = false; badRow.status = 'Not working'; }
+      tEmit('failover', {
+        provider: session.provider, kind: session.kind, quality: session.quality,
+        source_hash: session.sourceHash, label: session.gameLabel,
+        data: {
+          from_index: fromIdx, to_index: next.i,
+          from_provider: session.provider, to_provider: next.name,
+          from_kind: session.kind, reason: reason
+        }
+      }, true);
       say(`${reason} Switching to ${next.name}...`);
       play(currentQuery, next.i, null, currentIsLive, true);
       return true;
@@ -1507,7 +1803,15 @@ function startWatchdog(session) {
       session.lastTime = cur;
       session.lastProgressAt = now;
       if (session.stallStage > 0) {
+        const dur = session.stallStartedAt ? Math.max(0, now - session.stallStartedAt) : 0;
+        session.stallTotalMs = (session.stallTotalMs || 0) + dur;
+        session.stallStartedAt = null;
         session.stallStage = 0;
+        tEmit('stall', {
+          provider: session.provider, kind: session.kind, quality: session.quality,
+          source_hash: session.sourceHash, label: session.gameLabel,
+          data: {ms: dur, buffered_ahead_s: tBufferedAhead(), current_time_s: Math.round(cur * 10) / 10, recovery_step: 'recovered'}
+        }, false);
         say('Playing' + (session.note ? '. ' + session.note : '.'));
       }
       if (session.healthySince == null) session.healthySince = cur;
@@ -1522,6 +1826,13 @@ function startWatchdog(session) {
     if (stalledMs < 4000) return;
     if (session.stallStage === 0) {
       session.stallStage = 1;
+      session.stallStartedAt = now;
+      session.stallCount = (session.stallCount || 0) + 1;
+      tEmit('stall', {
+        provider: session.provider, kind: session.kind, quality: session.quality,
+        source_hash: session.sourceHash, label: session.gameLabel,
+        data: {ms: stalledMs, buffered_ahead_s: tBufferedAhead(), current_time_s: Math.round(cur * 10) / 10, recovery_step: 'nudge'}
+      }, false);
       say('Buffering... nudging stream.');
       try {
         if (hls) {
@@ -1536,6 +1847,11 @@ function startWatchdog(session) {
     } else if (stalledMs >= 8000 && session.stallStage === 1) {
       session.stallStage = 2;
       session.healthySince = null;
+      tEmit('stall', {
+        provider: session.provider, kind: session.kind, quality: session.quality,
+        source_hash: session.sourceHash, label: session.gameLabel,
+        data: {ms: stalledMs, buffered_ahead_s: tBufferedAhead(), current_time_s: Math.round(cur * 10) / 10, recovery_step: 'restart'}
+      }, false);
       say('Stream froze. Reconnecting...');
       session.restarting = true;
       try {
@@ -1546,6 +1862,14 @@ function startWatchdog(session) {
       }
       requestPlayback(session);
     } else if (stalledMs >= 13000) {
+      const dur = session.stallStartedAt ? Math.max(0, now - session.stallStartedAt) : stalledMs;
+      session.stallTotalMs = (session.stallTotalMs || 0) + dur;
+      session.stallStartedAt = now;
+      tEmit('stall', {
+        provider: session.provider, kind: session.kind, quality: session.quality,
+        source_hash: session.sourceHash, label: session.gameLabel,
+        data: {ms: stalledMs, buffered_ahead_s: tBufferedAhead(), current_time_s: Math.round(cur * 10) / 10, recovery_step: 'failover'}
+      }, true);
       if (!failoverPlayback(session, 'Stream stalled.')) {
         retryPlayback(session, true);
       }
@@ -1613,13 +1937,36 @@ function startHls(session) {
     fragLoadingRetryDelay: 500
   });
   session.fragErrors = 0;
-  player.on(Hls.Events.FRAG_LOADED, () => {
-    if (hls === player) session.fragErrors = 0;
+  player.on(Hls.Events.FRAG_LOADED, (_, data) => {
+    if (hls !== player) return;
+    session.fragErrors = 0;
+    try {
+      const stats = data && data.frag && data.frag.stats;
+      const bytes = stats ? (stats.total || stats.loaded || 0) : 0;
+      const loadMs = stats && stats.loading ? (stats.loading.end - stats.loading.start) : 0;
+      if (bytes > 0 && loadMs >= 20) {
+        const kbps = (bytes * 8) / loadMs;
+        session.kbpsSum = (session.kbpsSum || 0) + kbps;
+        session.kbpsCount = (session.kbpsCount || 0) + 1;
+        if (session.minKbps == null || kbps < session.minKbps) session.minKbps = kbps;
+      }
+    } catch (e) {}
   });
   player.on(Hls.Events.ERROR, (_, error) => {
     if (hls !== player) return;
     const code = error && error.response ? error.response.code : 0;
     const is403 = code === 403 || code === 401;
+    tEmit('hls_error', {
+      provider: session.provider, kind: session.kind, quality: session.quality,
+      source_hash: session.sourceHash, label: session.gameLabel,
+      data: {
+        http_status: code || 0,
+        error_type: error && error.type ? String(error.type) : 'unknown',
+        error_details: error && error.details ? String(error.details) : 'unknown',
+        fatal: !!error.fatal,
+        source_index: session.sourceIdx
+      }
+    }, !!error.fatal || is403);
     if (!error.fatal) {
       if (is403) {
         session.fragErrors = (session.fragErrors || 0) + 1;
@@ -1829,13 +2176,31 @@ async function play(query, i, button, isLive = true, isAuto = false) {
   Array.prototype.forEach.call(view.querySelectorAll('.row'), el => el.classList.remove('active'));
   if (rowEl) rowEl.classList.add('active');
   say((isAuto ? 'Switching to ' : 'Opening ') + label + '...');
-  const session = playback = {retries: 0, fragErrors: 0, stallStage: 0, userPaused: false, restarting: false, lastTime: 0, lastProgressAt: Date.now()};
+  const gameLabel = (document.getElementById('title') && document.getElementById('title').textContent) || '';
+  const session = playback = {
+    retries: 0, fragErrors: 0, stallStage: 0, userPaused: false, restarting: false,
+    lastTime: 0, lastProgressAt: Date.now(), openedAt: Date.now(), sourceIdx: i,
+    provider: label, kind: isLive ? 'live' : 'vod', quality: (rowMeta && rowMeta.quality) || '',
+    sourceHash: '', gameLabel: gameLabel, stallCount: 0, stallTotalMs: 0,
+    failoverCount: 0, kbpsSum: 0, kbpsCount: 0, minKbps: null, firstFrameSent: false, summarySent: false
+  };
   try {
     const urlPath = 'api/play?' + query + '&i=' + i + (isLive && !backupEnabled ? '&backup=0' : '');
     const [data, Hls] = await Promise.all([api(urlPath), browserHls()]);
     if (playback !== session) return;
     session.url = data.url;
     session.note = data.note;
+    if (data.meta) {
+      if (data.meta.provider) session.provider = data.meta.provider;
+      if (data.meta.kind) session.kind = data.meta.kind;
+      if (data.meta.quality) session.quality = data.meta.quality;
+      if (data.meta.source_hash) session.sourceHash = data.meta.source_hash;
+    }
+    tEmit('play_start', {
+      provider: session.provider, kind: session.kind, quality: session.quality,
+      source_hash: session.sourceHash, label: session.gameLabel,
+      data: {source_index: i, is_live: !!isLive, backup: !!(isLive && backupEnabled)}
+    }, false);
     const progressive = /\.(mp4|m4v|webm|mkv)([?#]|$)/i.test(data.url);
     if (data.subtitles) {
       let track = video.querySelector ? video.querySelector('track') : null;
@@ -1859,6 +2224,11 @@ async function play(query, i, button, isLive = true, isAuto = false) {
     scrollTo({top: 0, behavior: 'smooth'});
   } catch (e) {
     if (playback !== session) return;
+    tEmit('play_error', {
+      provider: session.provider, kind: session.kind, quality: session.quality,
+      source_hash: session.sourceHash, label: session.gameLabel,
+      data: {reason: e && e.message ? e.message : 'play failed', error_type: 'api_play', source_index: i}
+    }, true);
     if (rowMeta) { rowMeta.failed = true; rowMeta.ok = false; rowMeta.status = 'Not working'; }
     if (window.redrawSources) window.redrawSources();
     if (!failoverPlayback(session, label + ' failed.')) {
@@ -1868,6 +2238,11 @@ async function play(query, i, button, isLive = true, isAuto = false) {
 }
 video.addEventListener('error', () => {
   if (!playback || !playback.url || hls || !video.error) return;
+  tEmit('play_error', {
+    provider: playback.provider, kind: playback.kind, quality: playback.quality,
+    source_hash: playback.sourceHash, label: playback.gameLabel,
+    data: {reason: 'media_err_' + video.error.code, error_type: 'video_element', source_index: playback.sourceIdx}
+  }, true);
   if (video.error.code === MediaError.MEDIA_ERR_NETWORK) retryPlayback(playback, true, false);
   else if (!failoverPlayback(playback, 'Playback error.')) say('The player stopped. Try another source.');
 });
@@ -1888,6 +2263,25 @@ video.addEventListener('playing', () => {
   playback.userPaused = false;
   playback.lastProgressAt = Date.now();
   playback.stallStage = 0;
+  if (!playback.firstFrameSent) {
+    playback.firstFrameSent = true;
+    const ttff = playback.openedAt ? Math.max(0, Date.now() - playback.openedAt) : 0;
+    let bwKbps, brKbps;
+    try {
+      if (hls && typeof hls.bandwidthEstimate === 'number' && isFinite(hls.bandwidthEstimate)) {
+        bwKbps = Math.round(hls.bandwidthEstimate / 1000);
+      }
+      if (hls && hls.levels && hls.currentLevel >= 0 && hls.levels[hls.currentLevel]) {
+        const br = hls.levels[hls.currentLevel].bitrate;
+        if (typeof br === 'number' && isFinite(br)) brKbps = Math.round(br / 1000);
+      }
+    } catch (e) {}
+    tEmit('first_frame', {
+      provider: playback.provider, kind: playback.kind, quality: playback.quality,
+      source_hash: playback.sourceHash, label: playback.gameLabel,
+      data: {ttff_ms: ttff, bandwidth_kbps: bwKbps, bitrate_kbps: brKbps, source_index: playback.sourceIdx}
+    }, false);
+  }
   say('Playing' + (playback.note ? '. ' + playback.note : '.'));
 });
 video.addEventListener('timeupdate', () => {

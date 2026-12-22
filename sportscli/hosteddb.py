@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 
-from . import app, replays
+from . import app, replays, telemetry
 
 # Optional: the published host sets DATABASE_URL. Local tests and a missing
 # install must still boot, so this module never raises OSError for that.
@@ -28,7 +28,7 @@ except ImportError:
     _PSYCOPG = None
 
 _LOCK = threading.Lock()
-_MEMORY = {'games': {}, 'replays': {}, 'meta': {}}
+_MEMORY = {'games': {}, 'replays': {}, 'meta': {}, 'telemetry': []}
 _POOL = None
 _MIGRATED = False
 _PSYCOPG_CHECKED = False
@@ -54,6 +54,29 @@ _BUNDLED = (
      '  name text primary key,\n'
      '  value text not null\n'
      ');\n'),
+    ('002_telemetry_events.sql',
+     'create table if not exists telemetry_events (\n'
+     '  id bigserial primary key,\n'
+     '  created_at timestamptz not null default now(),\n'
+     '  session_id text not null,\n'
+     '  event text not null,\n'
+     '  source text not null default \'client\',\n'
+     '  browser text not null default \'other\',\n'
+     '  net_type text,\n'
+     '  downlink_mbps double precision,\n'
+     '  rtt_ms integer,\n'
+     '  save_data boolean,\n'
+     '  online boolean,\n'
+     '  provider text,\n'
+     '  kind text,\n'
+     '  quality text,\n'
+     '  source_hash text,\n'
+     '  label text,\n'
+     '  data jsonb not null default \'{}\'::jsonb\n'
+     ');\n'
+     'create index if not exists idx_telemetry_events_created_at on telemetry_events (created_at desc);\n'
+     'create index if not exists idx_telemetry_events_session_id on telemetry_events (session_id);\n'
+     'create index if not exists idx_telemetry_events_event on telemetry_events (event, created_at desc);\n'),
 )
 
 
@@ -373,6 +396,172 @@ class Store:
             _MEMORY['meta']['source_checks'] = merge(_MEMORY['meta'].get('source_checks', ''))
 
         _run(write_db, write_mem)
+
+    def record_telemetry(self, events):
+        """Insert sanitized telemetry rows and enforce retention pruning."""
+        if not events:
+            return 0
+        rows = []
+        now = dt.datetime.now(dt.timezone.utc)
+        for item in events:
+            if not isinstance(item, dict) or not item.get('session_id') or not item.get('event'):
+                continue
+            created = item.get('created_at')
+            if isinstance(created, str):
+                try:
+                    created = dt.datetime.fromisoformat(created.replace('Z', '+00:00'))
+                except ValueError:
+                    created = now
+            if not isinstance(created, dt.datetime):
+                created = now
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=dt.timezone.utc)
+            rows.append({
+                'created_at': created,
+                'session_id': item['session_id'],
+                'event': item['event'],
+                'source': item.get('source') or 'client',
+                'browser': item.get('browser') or 'other',
+                'net_type': item.get('net_type'),
+                'downlink_mbps': item.get('downlink_mbps'),
+                'rtt_ms': item.get('rtt_ms'),
+                'save_data': item.get('save_data'),
+                'online': item.get('online'),
+                'provider': item.get('provider'),
+                'kind': item.get('kind'),
+                'quality': item.get('quality'),
+                'source_hash': item.get('source_hash'),
+                'label': item.get('label'),
+                'data': item.get('data') if isinstance(item.get('data'), dict) else {},
+            })
+        if not rows:
+            return 0
+
+        def write_db(conn):
+            with conn.cursor() as cur:
+                cur.executemany(
+                    'insert into telemetry_events '
+                    '(created_at, session_id, event, source, browser, net_type, downlink_mbps, '
+                    'rtt_ms, save_data, online, provider, kind, quality, source_hash, label, data) '
+                    'values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)',
+                    [
+                        (
+                            r['created_at'], r['session_id'], r['event'], r['source'],
+                            r['browser'], r['net_type'], r['downlink_mbps'], r['rtt_ms'],
+                            r['save_data'], r['online'], r['provider'], r['kind'],
+                            r['quality'], r['source_hash'], r['label'],
+                            json.dumps(r['data'], separators=(',', ':')),
+                        )
+                        for r in rows
+                    ])
+            conn.execute(
+                "delete from telemetry_events where created_at < now() - interval '7 days'")
+            conn.execute(
+                'delete from telemetry_events where id in ('
+                'select id from telemetry_events order by created_at desc, id desc offset %s)',
+                (telemetry.MAX_DB_ROWS,))
+            return len(rows)
+
+        def write_mem():
+            buf = _MEMORY.setdefault('telemetry', [])
+            cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=telemetry.RETENTION_DAYS)
+            if buf:
+                buf[:] = [r for r in buf if r.get('created_at', now) >= cutoff]
+            buf.extend(rows)
+            if len(buf) > telemetry.MAX_MEMORY_ROWS:
+                del buf[:-telemetry.MAX_MEMORY_ROWS]
+            return len(rows)
+
+        return _run(write_db, write_mem)
+
+    def _query_telemetry_rows(self, hours=24, event=None, session_id=None, limit=200, *, max_limit=1000):
+        hours = max(1, min(168, int(hours)))
+        limit = max(1, min(max_limit, int(limit)))
+        cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours)
+
+        def read_db(conn):
+            clauses = ['created_at >= %s']
+            params = [cutoff]
+            if event:
+                clauses.append('event = %s')
+                params.append(event)
+            if session_id:
+                clauses.append('session_id = %s')
+                params.append(session_id)
+            params.append(limit)
+            sql = (
+                'select created_at, session_id, event, source, browser, net_type, downlink_mbps, '
+                'rtt_ms, save_data, online, provider, kind, quality, source_hash, label, data '
+                'from telemetry_events where ' + ' and '.join(clauses)
+                + ' order by created_at desc, id desc limit %s'
+            )
+            out = []
+            for row in conn.execute(sql, tuple(params)).fetchall():
+                created = row[0]
+                out.append({
+                    'created_at': created.isoformat() if isinstance(created, dt.datetime) else str(created),
+                    'session_id': row[1],
+                    'event': row[2],
+                    'source': row[3],
+                    'browser': row[4],
+                    'net_type': row[5],
+                    'downlink_mbps': row[6],
+                    'rtt_ms': row[7],
+                    'save_data': row[8],
+                    'online': row[9],
+                    'provider': row[10],
+                    'kind': row[11],
+                    'quality': row[12],
+                    'source_hash': row[13],
+                    'label': row[14],
+                    'data': row[15] if isinstance(row[15], dict) else {},
+                })
+            return out
+
+        def read_mem():
+            buf = _MEMORY.get('telemetry') or []
+            out = []
+            for row in reversed(buf):
+                created = row.get('created_at')
+                if not isinstance(created, dt.datetime) or created < cutoff:
+                    continue
+                if event and row.get('event') != event:
+                    continue
+                if session_id and row.get('session_id') != session_id:
+                    continue
+                item = dict(row)
+                item['created_at'] = created.isoformat()
+                out.append(item)
+                if len(out) >= limit:
+                    break
+            return out
+
+        return _run(read_db, read_mem)
+
+    def query_telemetry(self, hours=24, event=None, session_id=None, limit=200):
+        """Return recent telemetry events filtered by time window, event name, or session."""
+        return self._query_telemetry_rows(hours=hours, event=event, session_id=session_id, limit=limit)
+
+    def telemetry_summary(self, hours=24):
+        """Aggregate diagnostic metrics over recent telemetry events."""
+        hours = max(1, min(168, int(hours)))
+        rows = self._query_telemetry_rows(hours=hours, limit=telemetry.MAX_DB_ROWS, max_limit=telemetry.MAX_DB_ROWS)
+        return telemetry.summarize_events(rows, hours=hours)
+
+
+def record_telemetry(events):
+    """Module-level helper writing telemetry events to the shared Store."""
+    return Store().record_telemetry(events)
+
+
+def query_telemetry(hours=24, event=None, session_id=None, limit=200):
+    """Module-level helper querying telemetry events from the shared Store."""
+    return Store().query_telemetry(hours=hours, event=event, session_id=session_id, limit=limit)
+
+
+def telemetry_summary(hours=24):
+    """Module-level helper summarizing recent telemetry events from the shared Store."""
+    return Store().telemetry_summary(hours=hours)
 
 
 def proxy_secret():
