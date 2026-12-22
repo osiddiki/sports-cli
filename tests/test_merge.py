@@ -1094,6 +1094,16 @@ class MultiSourceAndRebaseTest(unittest.TestCase):
             self.assertGreater(diff, 0.5)
             self.assertLess(diff, 3.0)
 
+    def test_stray_bytes_inside_a_segment_do_not_hide_the_video_after_them(self):
+        packets = [ts_pes(0x100, 0xE0, k * 45000) for k in range(30)]
+        whole = b''.join(packets)
+        joined = b''.join(packets[:10]) + b'\x00\x47' * 28 + b'\x00' + b''.join(packets[10:])
+        self.assertEqual(relay._media(whole), whole)
+        self.assertEqual(relay._media(whole + b'\x47\x00'), whole, 'an unfinished last packet is dropped')
+        self.assertEqual(relay._media(joined), whole)
+        first, last, frames = merge.video_bounds(relay._media(joined))
+        self.assertEqual((merge.pts_seconds(last, first), frames), (14.5, 30))
+
     def test_audio_muxed_away_from_video_does_not_push_each_segment_later(self):
         # A real restream: each segment is listed as 9.28 s but holds 2 s of video, and its audio is stamped
         # 7.3 s before its video. Measured across both, each segment seemed to overlap the last by 7.3 s, so

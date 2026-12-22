@@ -285,15 +285,23 @@ class Web:
         """api/play, recorded: which source, how long resolving took, and whether it worked."""
         started = time.monotonic()
         fields = {'league': query.get('league'), 'target': next((k for k in ('game', 'channel', 'replay', 'show') if k in query), None),
-                  'backup': query.get('backup') != '0', 'recover': query.get('recover') == '1'}
+                  'auto': query.get('i') == 'auto', 'cap': query.get('cap'), 'backup': query.get('backup') != '0', 'recover': query.get('recover') == '1'}
         try:
             data = self.with_tv_url(self.play(query))
         except Exception as exc:
             telemetry.event('web_play', ok=False, error=str(exc), seconds=time.monotonic() - started, **fields)
             raise
         telemetry.event('web_play', ok=True, seconds=time.monotonic() - started, note=data.get('note', ''),
+                        source=self.source_name(query, data), height=data.get('height'),
                         relayed='/p/' in str(data.get('url', '')), **fields)
         return data
+
+    def source_name(self, query, data):
+        try:
+            feed = self.listing({k: v for k, v in query.items() if k != 'refresh'}).feeds[int(data.get('i', query.get('i')))]
+            return f'{feed.source} {feed.label}'
+        except Exception:  # noqa: BLE001 - only a name for the record
+            return None
 
     def client_event(self, query):
         """What the page's player reports (errors, stalls, start time), at most a few a minute."""
@@ -546,7 +554,59 @@ class Web:
 
     # Playback
 
+    AUTO_TRIES = 4    # sources one tap on Watch now goes through before it gives up
+    AUTO_WAIT = 5     # seconds it waits for sources to pass their checks
+    REMOTE_CAP = 720  # Watch now's picture height through a tunnel: a home upload rarely carries more
+
+    @staticmethod
+    def height_of(found, index):
+        """A source's measured or listed picture height; HD and SD labels count as 1080 and 480, 0 is unknown."""
+        feed = found.feeds[index]
+        height = found.checks.get(index, (None, None, None))[1] or app.listed_height(feed)
+        label = re.search(r'(?:^|\|)\s*(F?HD|SD)\s*(?:\||$)', feed.label or '', re.I)
+        return height or (0 if not label else 480 if label.group(1).upper() == 'SD' else 1080)
+
+    def auto_order(self, found, side='', cap=0, skip=()):
+        """Source indices to try for Watch now, best first. With a cap (the viewer's connection could not
+        keep up), sources known to fit it lead, then unknown ones, then sharper ones."""
+        def fits(index):
+            height = self.height_of(found, index)
+            return 0 if not cap or 0 < height <= cap else 1 if not height else 2
+        indices = [i for i, feed in enumerate(found.feeds)
+                   if not found.failed(i) and (not side or feed.side == side)]
+        def rank(index):
+            status, _, speed = found.checks.get(index, (None, None, None))
+            return app.source_rank(found.feeds[index], status, self.height_of(found, index), speed)
+        # When nothing fits, the lightest is the closest.
+        return sorted(indices, key=lambda i: (i in skip, fits(i), self.height_of(found, i) if fits(i) == 2 else 0, rank(i)))
+
+    def play_auto(self, query):
+        """One tap: play the best source, moving past any that will not open."""
+        found = self.listing(query)
+        side = str(query.get('side', '')).lower()
+        cap = int(query.get('cap') or 0) or (self.REMOTE_CAP if self.tv_links_on else 0)
+        skip = {int(i) for i in str(query.get('skip', '')).split(',') if i.isdigit()}
+        deadline = time.monotonic() + self.AUTO_WAIT
+        while time.monotonic() < deadline:
+            order = self.auto_order(found, side, cap, skip)
+            waiting = [self.height_of(found, i) for i in order if found.checks.get(i, (None,))[0] == 'checking']
+            passed = [self.height_of(found, i) for i in order if found.checks.get(i, (None,))[0] == 'OK']
+            # Good enough once nothing sharper (that would fit) is still being checked.
+            if not waiting or passed and not any(max(passed) < h and (not cap or h <= cap) for h in waiting): break
+            time.sleep(.2)
+        error = None
+        for index in self.auto_order(found, side, cap, skip)[:self.AUTO_TRIES]:
+            try:
+                data = self.play({**query, 'cap': str(cap or ''), 'i': str(index), 'revision': found.revision, 'recover': '0'})
+            except Exception as exc:  # noqa: BLE001 - providers fail in many ways; the next source may work
+                error = exc
+                if not isinstance(exc, app.DependencyError): found.checks[index] = ('Failed', None, None)
+                continue
+            return {**data, 'i': index, 'revision': found.revision, 'height': self.height_of(found, index)}
+        raise RuntimeError('No working source right now.' + (f' ({error})' if error else ''))
+
     def play(self, query):
+        if query.get('i') == 'auto': return self.play_auto(query)
         found = self.listing(query)
         if query.get('revision', found.revision) != found.revision:
             raise ValueError('The source list changed. Refresh it and choose a source again.')
@@ -555,7 +615,7 @@ class Web:
         if feed.kind == 'file':
             return self.local_session(feed)
 
-        backups = self.backups(found, index, limit=4) if (found.live and query.get('backup') != '0') else []
+        backups = self.backups(found, index, limit=4, cap=int(query.get('cap') or 0)) if (found.live and query.get('backup') != '0') else []
         pool = concurrent.futures.ThreadPoolExecutor(len(backups)) if backups else None
         pending = [(pool.submit(self.player.resolve_feed, found.feeds[i]), found.feeds[i]) for i in backups] if pool else []
         note = ''
@@ -598,11 +658,12 @@ class Web:
         return {'url': f'/{self.token}/media/{urllib.parse.quote(rel)}', 'note': '', 'mpv': options,
                 'subtitles': subtitles}
 
-    def backups(self, found, index, limit=2):
+    def backups(self, found, index, limit=2, cap=0):
         """Up to `limit` other working sources for the same broadcast side, never mixing home and away."""
         feed = found.feeds[index]
         options = [i for i, item in enumerate(found.feeds) if i != index and not found.failed(i) and item.url != feed.url
-                   and (feed.side == 'unknown' or item.side in (feed.side, 'unknown'))]
+                   and (feed.side == 'unknown' or item.side in (feed.side, 'unknown'))
+                   and (not cap or self.height_of(found, i) <= max(cap, self.height_of(found, index)))]
         options.sort(key=lambda i: app.backup_rank(found.feeds[i], feed, *found.checks.get(i, (None, None, None))))
         return options[:limit]
 
@@ -1212,6 +1273,7 @@ main{display:block;max-width:680px;margin:0 auto;padding:12px 16px 96px;padding:
 .sdot.ok{background:var(--ok)}.sdot.lag{background:var(--warn)}.sdot.fail{background:var(--bad)}.sdot.wait{background:#7d8794}
 .st{font-weight:600}
 .st.ok{color:var(--ok)}.st.lag{color:var(--warn)}.st.fail{color:var(--bad)}.st.wait{color:var(--muted)}
+.watch{width:100%;height:48px;font-size:16px;margin:4px 0 6px}
 .toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:0 0 8px}
 .seg{display:inline-flex;padding:2px;gap:2px;border:1px solid var(--line);border-radius:999px;background:var(--surface)}
 .segb{display:inline-flex;align-items:center;height:30px;padding:0 8px;border-radius:999px;font-size:12.5px;font-weight:600;color:var(--muted);white-space:nowrap;transition:transform 140ms var(--ease-out),background-color 140ms var(--ease-out),color 140ms var(--ease-out)}
@@ -1528,6 +1590,28 @@ function formatDay(dayStr) {
   const [y, m, d] = dayStr.split('-').map(Number);
   return new Date(y, m - 1, d).toLocaleDateString([], {weekday: 'short', month: 'short', day: 'numeric'});
 }
+// Watch now: the server picks the source. A connection that cannot keep up gets a lighter one, remembered a few hours.
+function savedCap() {
+  const [cap, at] = String(readPreference('cap') || '').split('@').map(Number);
+  return cap > 0 && Date.now() - at < 6 * 3600e3 ? cap : 0;
+}
+function playPath(session) { return session.path + (session.cap ? '&cap=' + session.cap : ''); }
+function chose(session, data) {
+  if (!session.auto || data.i === undefined) return;
+  session.source = data.i; session.height = data.height || 0; session.revision = data.revision; session.slow = 0;
+  activeSourceIdx = data.i;
+  if (viewActions.recheck) viewActions.recheck();
+}
+function lighten(session, why) {
+  if (playback !== session || !session.auto || !session.isLive || session.resolving || session.retryTimer || wireless()) return;
+  const cap = !session.height || session.height > 720 ? 720 : 480;
+  if (session.cap && session.cap <= cap) return;  // already asked for this or less
+  session.cap = cap; session.slow = 0;
+  writePreference('cap', cap + '@' + Date.now());
+  report('lighter', {cap: cap, from: session.height, why: why});
+  say('Your connection is slow. Switching to a lighter stream...');
+  retryPlayback(session, true, true);
+}
 function retryPlayback(session, restart, renew = false) {
   if (playback !== session || session.userPaused || session.resolving || video.ended) return;
   clearTimeout(session.stallTimer);
@@ -1558,16 +1642,17 @@ function retryPlayback(session, restart, renew = false) {
     }
     if ((session.isLive || session.tvUrl) && (renew || session.retries > 1)) {
       session.resolving = true;
-      const alternate = session.retries % 2 === 0 ? '&recover=1' : '';
+      const alternate = session.retries % 2 === 0 ? (session.auto ? '&skip=' + session.source : '&recover=1') : '';
       let data;
       try {
-        data = await api(session.path + alternate);
+        data = await api(playPath(session) + alternate);
       } catch (e) {
       } finally {
         session.resolving = false;
       }
       if (playback !== session || session.userPaused) return;
       if (!data) { retryPlayback(session, true, true); return; }
+      chose(session, data);
       session.url = data.url;
       session.tvUrl = data.tv_url;
       session.note = data.note;
@@ -1594,6 +1679,13 @@ function startHls(session) {
     const restart = error.type !== Hls.ErrorTypes.NETWORK_ERROR ||
       error.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR || error.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT;
     retryPlayback(session, restart);
+  });
+  if (session.auto && Hls.Events.FRAG_LOADED) player.on(Hls.Events.FRAG_LOADED, (_, data) => {
+    const load = data.frag && data.frag.stats && data.frag.stats.loading;
+    if (hls !== player || !load || !data.frag.duration) return;
+    // Video that takes about as long to arrive as to play will stall soon: change before it does.
+    session.slow = load.end - load.start > data.frag.duration * 900 ? session.slow + 1 : 0;
+    if (session.slow >= 2) lighten(session, 'slow');
   });
   player.loadSource(session.url);
   player.attachMedia(video);
@@ -1802,12 +1894,25 @@ async function sources(query, title, tab, isLive = true) {
   frame(title, true, tab); stop();
   sideFilter = 'all';
   const mine = route;
-  let rows = [], revision, loading = true, problem = '', markup = '', request = 0, pressing = false;
+  let rows = [], revision, loading = true, problem = '', markup = '', request = 0, pressing = false, order = [], shown = {};
   const cls = r => r.failed ? 'fail' : r.status.startsWith('May lag') ? 'lag' : r.ok ? 'ok' : 'wait';
   const row = (r, selected, disabled) => {
     const st = cls(r);
     return `<button type="button" class="row${selected === r.i ? ' active' : ''}" data-act="play" data-q="${esc(query)}" data-i="${r.i}" data-live="${isLive ? 1 : 0}" data-rev="${esc(revision)}"${disabled ? ' disabled' : ''}><span class="sdot ${st}"></span><span class="row-body"><span class="t">${esc(r.name)}</span><span class="s"><span class="st ${st}">${esc(r.status)}</span>${r.quality && r.quality !== '-' ? ' · ' + esc(r.quality) : ''}${r.side && r.side !== '-' ? ' · ' + esc(r.side) : ''}${!r.failed && r.detail ? ' · ' + esc(r.detail) : ''}</span></span>${svg(P.chev, 'chev')}</button>`;
   };
+  // Rows keep the place they first had: a check finishing or a source failing changes its label, never the order.
+  const settle = (data, sort) => {
+    if (sort || data.revision !== revision) { order = []; shown = {}; }
+    data.sources.forEach(r => {
+      if (order.indexOf(r.i) < 0) order.push(r.i);
+      if (!r.hidden) shown[r.i] = true;
+    });
+    best = data.sources.map(r => r.i);
+    rows = data.sources.map(r => Object.assign({}, r, {hidden: r.hidden && !shown[r.i]}))
+      .sort((a, b) => order.indexOf(a.i) - order.indexOf(b.i));
+    latest = data; revision = data.revision;
+  };
+  let best = [], latest = null;
   const render = () => {
     if (mine !== route || pressing) return;
     const hidden = rows.filter(r => r.hidden).length;
@@ -1819,8 +1924,10 @@ async function sources(query, title, tab, isLive = true) {
     const busy = loading || checking > 0;
     const controls = `<div class="toolbar"><button type="button" class="btn" data-act="refresh"${loading ? ' disabled' : ''}>${svg(P.refresh, busy ? 'spin' : '')}Refresh</button>${sides.size > 1 ? `<div class="seg"><button type="button" class="segb${sideFilter === 'all' ? ' on' : ''}" data-act="side" data-side="all" aria-pressed="${sideFilter === 'all'}">All</button>${[...sides].map(s => `<button type="button" class="segb${sideFilter === s ? ' on' : ''}" data-act="side" data-side="${esc(s)}" aria-pressed="${sideFilter === s}">${esc(s)}</button>`).join('')}</div>` : ''}${isLive ? `<button type="button" class="toggle${backupEnabled ? ' on' : ''}" data-act="backup" aria-pressed="${backupEnabled}"><span class="tdot"></span>Backup ${backupEnabled ? 'on' : 'off'}</button>` : ''}</div>`;
     const note = loading ? 'Finding sources…' : checking ? `Checking ${checking} ${checking === 1 ? 'source' : 'sources'}…` : (problem && visible.length ? problem : '');
+    const unsorted = !checking && !loading && best.join() !== order.join();
+    const watch = visible.length > 1 ? `<button type="button" class="btn watch" data-act="watch"${loading ? ' disabled' : ''}>▶ Watch ${sideFilter === 'all' ? 'now' : esc(sideFilter.toLowerCase()) + ' broadcast'}</button><div class="note">Picks the best source and changes it for you if it stalls. Or choose one:${unsorted ? ' <button type="button" class="more" data-act="sort">Best first</button>' : ''}</div>` : '';
     const body = visible.length
-      ? `<div class="list">${visible.map(r => row(r, selected, loading)).join('')}</div>`
+      ? watch + `<div class="list">${visible.map(r => row(r, selected, loading)).join('')}</div>`
       : loading ? skeleton(4, 'dot')
       : problem ? empty(svg(P.alert), 'Sources unavailable', problem, '<button type="button" class="btn" data-act="refresh">Try again</button>')
       : empty(svg(P.alert), hidden ? 'No working sources' : 'No sources available', hidden ? 'Show the failed ones below, or refresh to check again.' : 'Nothing to play here right now. Try refreshing.');
@@ -1837,7 +1944,7 @@ async function sources(query, title, tab, isLive = true) {
     try {
       const data = await api('api/sources?' + query + (force ? '&refresh=1' : ''));
       if (mine !== route || current !== request) return;
-      rows = data.sources; revision = data.revision; problem = '';
+      settle(data); problem = '';
     } catch (err) {
       if (mine !== route || current !== request) return;
       problem = 'Could not load sources. ' + err.message;
@@ -1852,6 +1959,9 @@ async function sources(query, title, tab, isLive = true) {
   view.onpointerup = view.onpointercancel = view.onpointerleave = release;
   viewActions = {
     refresh: () => load(true),
+    recheck: () => load(),
+    sort: () => { if (latest) settle(latest, true); render(); },
+    watch: el => play(query, 'auto', el, isLive),
     side: el => { sideFilter = el.dataset.side || 'all'; render(); },
     failed: () => { showFailed = !showFailed; render(); },
     backup: () => { backupEnabled = !backupEnabled; writePreference('backup', backupEnabled ? '1' : '0'); render(); },
@@ -1863,13 +1973,16 @@ async function play(query, i, button, isLive = true, revision) {
   Array.prototype.forEach.call(view.querySelectorAll('.row'), el => el.classList.remove('active'));
   button.classList.add('active');
   say('Opening ' + ((button.querySelector('.t') || {}).textContent || 'source') + '...');
-  const path = 'api/play?' + query + '&i=' + i + (revision ? '&revision=' + revision : '')
+  const auto = i === 'auto';
+  const side = auto && sideFilter !== 'all' ? '&side=' + encodeURIComponent(sideFilter.toLowerCase()) : '';
+  const path = 'api/play?' + query + '&i=' + i + side + (revision ? '&revision=' + revision : '')
     + (isLive && !backupEnabled ? '&backup=0' : '');
-  const session = playback = {path, isLive, revision, retries: 0, userPaused: false, restarting: false};
+  const session = playback = {path, isLive, revision, auto, cap: auto ? savedCap() : 0, slow: 0, retries: 0, userPaused: false, restarting: false};
   try {
     const hlsLoad = browserHls();
-    const data = await api(path);
+    const data = await api(playPath(session));
     if (playback !== session) return;
+    chose(session, data);
     session.url = data.url;
     session.tvUrl = data.tv_url;
     session.note = data.note;
@@ -1900,7 +2013,7 @@ async function play(query, i, button, isLive = true, revision) {
     requestPlayback(session);
     scrollTo(0, 0);
   } catch (e) {
-    if (playback === session) { say(e.message + ' Try another source.'); if (viewActions.refresh) viewActions.refresh(); }
+    if (playback === session) { say(e.message + ' Try another source.'); if (viewActions.recheck) viewActions.recheck(); }
   }
 }
 video.addEventListener('error', () => {
@@ -1940,7 +2053,13 @@ video.addEventListener('loadstart', function () { if (playback && !playback.aske
 video.addEventListener('playing', function () {
   if (!playback) return;
   if (playback.asked && !playback.reportedStart) { playback.reportedStart = true; report('start', {seconds: (Date.now() - playback.asked) / 1000}); }
-  if (stallStart) { var waited = (Date.now() - stallStart) / 1000; stallStart = 0; if (waited > 1) report('stall', {seconds: waited, at: Math.round(video.currentTime)}); }
+  if (stallStart) { var waited = (Date.now() - stallStart) / 1000; stallStart = 0; if (waited > 1) {
+    report('stall', {seconds: waited, at: Math.round(video.currentTime)});
+    if (playback.auto) {
+      playback.stalls = (playback.stalls || []).filter(function (t) { return Date.now() - t < 120000; }).concat(Date.now());
+      if (playback.stalls.length >= 2) { playback.stalls = []; lighten(playback, 'stalls'); }
+    }
+  } }
 });
 video.addEventListener('waiting', function () { if (playback && playback.started && !stallStart) stallStart = Date.now(); });
 video.addEventListener('error', function () {

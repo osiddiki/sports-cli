@@ -292,10 +292,9 @@ def _media(data):
     if data[:1] == b'\x47':
         if len(data) < 188 or (len(data) >= 376 and data[188] != 0x47):
             raise ValueError('invalid or truncated transport stream')
-        tail = len(data) % 188
-        return data[:-tail] if tail else data
+        return merge.align_packets(data)
     if data.lstrip()[:1] == b'<': raise ValueError('received a web page instead of media')
-    try: return unwrap_segment(data)
+    try: return merge.align_packets(unwrap_segment(data))
     except ValueError:
         if data.startswith((b'\x89PNG', b'RIFF')): raise
         return data

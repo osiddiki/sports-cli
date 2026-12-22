@@ -593,6 +593,53 @@ vm.runInContext(pageScript, sandbox);
   assert.strictEqual(hlsInstances[hlsInstances.length - 1].url, '/secret/p/second.m3u8');
   sandbox.stop();
 
+  // The source list stays put: checks finishing and sources failing change labels, never the order.
+  const src = (i, extra = {}) => Object.assign({i, name: 'S' + i, side: '-', quality: '', status: 'Checking', detail: '',
+    failed: false, hidden: false, ok: false, checking: true}, extra);
+  const done = (i, extra = {}) => src(i, Object.assign({checking: false, ok: true, status: 'OK'}, extra));
+  const bad = i => done(i, {ok: false, failed: true, hidden: true, status: 'Failed'});
+  let listing = {revision: 'r1', sources: [src(0), src(1), src(2)]};
+  const asked = [];
+  const flush = async () => { for (let n = 0; n < 8; n++) await new Promise(resolve => setImmediate(resolve)); };
+  const shownOrder = () => [...elements.view.innerHTML.matchAll(/data-act="play"[^>]*data-i="(\d+)"/g)].map(m => +m[1]);
+  sandbox.fetch = async path => {
+    asked.push(path);
+    if (path.startsWith('api/sources')) return {ok: true, json: async () => listing};
+    if (path.includes('&i=1')) return {ok: false, status: 502, json: async () => ({error: 'Source unavailable'})};
+    return {ok: true, json: async () => ({url: '/secret/p/auto' + asked.length + '.m3u8', i: 2, revision: 'r1', height: 1080})};
+  };
+  for (const el of Object.values(elements)) el.setAttribute = () => {};  // lets the page's own navigation run
+  sandbox.location.hash = '#/game/nba/1';
+  sandbox.go();
+  await flush();
+  assert.deepStrictEqual(shownOrder(), [0, 1, 2]);
+  listing = {revision: 'r1', sources: [done(2), done(0), bad(1)]};
+  runNextTimer(); await flush();
+  assert.deepStrictEqual(shownOrder(), [0, 1, 2], 'finished checks must not move rows, or drop one on screen');
+  assert.ok(elements.view.innerHTML.includes('data-act="sort"'), 'sorting is offered, not imposed');
+  asked.length = 0;
+  await sandbox.play('league=nba&game=1', 1, btn, true, 'r1'); await flush();
+  assert.ok(!asked.some(path => path.includes('refresh=1')), 'a source that fails must not reload the whole list');
+  assert.deepStrictEqual(shownOrder(), [0, 1, 2]);
+
+  // Watch now: the server picks; a connection that cannot keep up asks for a lighter source, once per step.
+  asked.length = 0;
+  FakeHls.Events.FRAG_LOADED = 'fragLoaded';
+  await sandbox.play('league=nba&game=1', 'auto', btn, true); await flush();
+  assert.ok(asked[0].includes('&i=auto') && !asked[0].includes('cap='));
+  let live = hlsInstances[hlsInstances.length - 1];
+  elements.video.emit('playing');
+  const fragment = seconds => live.handlers.fragLoaded('x', {frag: {duration: 4, stats: {loading: {start: 0, end: seconds * 1000}}}});
+  fragment(5); fragment(1); fragment(5);
+  assert.ok(!asked.some(path => path.includes('cap=')), 'one slow piece now and then is not a slow connection');
+  fragment(5);
+  while (!asked.some(path => path.includes('cap=')) && runNextTimer()) await flush();
+  assert.ok(asked.some(path => path.includes('&i=auto') && path.includes('cap=720')), 'two in a row ask for 720p or less');
+  await flush();
+  sandbox.stop();
+  delete FakeHls.Events.FRAG_LOADED;
+  timers.clear();
+
   // A smart TV claims native HLS, but its built-in player gives up on a source switch: it gets hls.js.
   sandbox.navigator.userAgent = 'Mozilla/5.0 (SMART-TV; Linux; Tizen 5.0) AppleWebKit/537.36 SamsungBrowser/2.2 TV Safari/537.36';
   assert.strictEqual(Boolean(sandbox.smartTv()), true, 'a Samsung TV browser must count as a smart TV');

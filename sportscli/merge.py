@@ -218,6 +218,25 @@ def ts_timestamp_bounds(data):
     return min_ts, max_ts
 
 
+def align_packets(data):
+    """The transport stream with any bytes between its 188-byte packets removed.
+
+    A segment joined from parts can carry stray bytes at a join. Players skip them, but everything here
+    steps packet by packet, and used to lose the rest of the segment there."""
+    whole = len(data) - len(data) % 188
+    if data[:whole:188].count(0x47) == whole // 188: return data[:whole] if whole < len(data) else data
+    out, pos, n, synced = bytearray(), 0, len(data), True
+    while pos + 188 <= n:
+        # Once lost, two sync bytes a packet apart mark the next packet: 0x47 alone also occurs in video.
+        if data[pos] == 0x47 and (synced or pos + 188 == n or (pos + 188 < n and data[pos + 188] == 0x47)):
+            out += data[pos:pos + 188]; pos += 188; synced = True
+            continue
+        synced = False
+        pos = data.find(b'\x47', pos + 1)
+        if pos < 0: break
+    return bytes(out)
+
+
 def video_bounds(data):
     """(first, last, frames) of the video PES timestamps in an MPEG-TS segment, or None without video.
 
