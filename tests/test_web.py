@@ -392,10 +392,16 @@ class PhoneHTTPTests(unittest.TestCase):
                     data = json.loads(leagues.read())
                     self.assertTrue(any(item['id'] == 'nba' for item in data))
 
-                    connection.request('GET', '/wrong')
-                    missing = connection.getresponse()
-                    missing.read()
-                    self.assertEqual(missing.status, 404)
+                    connection.request('GET', '/fixture?tv=1')
+                    redirect = connection.getresponse()
+                    redirect.read()
+                    self.assertEqual(redirect.getheader('Location'), '/fixture/?tv=1')
+
+                    for path in ('/wrong', '/fixtureX/', '/api/leagues'):
+                        connection.request('GET', path)
+                        missing = connection.getresponse()
+                        missing.read()
+                        self.assertEqual(missing.status, 404, path)
                 finally:
                     connection.close()
             finally:
