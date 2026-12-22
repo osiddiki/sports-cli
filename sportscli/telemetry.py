@@ -72,11 +72,11 @@ def _open(path):
     return os.fdopen(fd, 'a', encoding='utf8')
 
 
-def event(kind, **fields):
+def event(kind, /, **fields):
     """Record one event. Never raises: telemetry must not get in the way of playback."""
     if os.environ.get('SPORTS_TELEMETRY') == '0': return
     record = {'t': dt.datetime.now().astimezone().isoformat(timespec='milliseconds'), 'run': RUN, 'kind': kind}
-    record.update(_clean(fields))
+    record.update({k: v for k, v in _clean(fields).items() if k not in record})
     try:
         line = json.dumps(record, separators=(',', ':'), default=str) + '\n'
         with _lock:

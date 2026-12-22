@@ -284,7 +284,7 @@ class Web:
     def logged_play(self, query):
         """api/play, recorded: which source, how long resolving took, and whether it worked."""
         started = time.monotonic()
-        fields = {'league': query.get('league'), 'kind': next((k for k in ('game', 'channel', 'replay', 'show') if k in query), None),
+        fields = {'league': query.get('league'), 'target': next((k for k in ('game', 'channel', 'replay', 'show') if k in query), None),
                   'backup': query.get('backup') != '0', 'recover': query.get('recover') == '1'}
         try:
             data = self.with_tv_url(self.play(query))
