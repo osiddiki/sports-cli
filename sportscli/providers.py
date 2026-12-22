@@ -7,9 +7,15 @@ import ipaddress
 import json
 import re
 import socket
+import urllib.error
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
+
+try:
+    from curl_cffi import requests as _cffi_requests
+except ImportError:
+    _cffi_requests = None
 
 UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'
 NBABITE = 'https://nbabite.st'
@@ -73,13 +79,54 @@ class PublicRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _cffi_get_bytes(url, headers, limit, timeout):
+    """Fetch a public URL using Chrome TLS impersonation, validating every redirect hop."""
+    current = url
+    for _ in range(6):
+        if not public_url(current, require_dns=True):
+            raise ValueError('private redirect rejected')
+        response = _cffi_requests.get(
+            current,
+            headers=headers,
+            impersonate='chrome',
+            allow_redirects=False,
+            timeout=timeout,
+            stream=True,
+        )
+        try:
+            status = response.status_code
+            if status in (301, 302, 303, 307, 308):
+                location = response.headers.get('location')
+                if not location:
+                    raise urllib.error.HTTPError(current, status, f'HTTP {status}', None, None)
+                current = urllib.parse.urljoin(current, location)
+                continue
+            if status >= 400:
+                raise urllib.error.HTTPError(current, status, f'HTTP {status}', None, None)
+            chunks = bytearray()
+            for chunk in response.iter_content(chunk_size=65536):
+                chunks.extend(chunk)
+                if len(chunks) > limit:
+                    raise ValueError('response too large')
+            return bytes(chunks), current
+        finally:
+            response.close()
+    raise ValueError('too many redirects')
+
+
 def fetch_html(url, referer=None, limit=1_500_000, timeout=15):
     if not public_url(url, require_dns=True): raise ValueError('invalid public URL')
     headers = {'User-Agent':UA, 'Accept':'text/html,application/xhtml+xml,*/*'}
     if referer: headers['Referer'] = referer
     opener = urllib.request.build_opener(PublicRedirect())
-    with opener.open(urllib.request.Request(url,headers=headers),timeout=timeout) as r:
-        data = r.read(limit+1); final = r.url
+    try:
+        with opener.open(urllib.request.Request(url,headers=headers),timeout=timeout) as r:
+            data = r.read(limit+1); final = r.url
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 429, 503) and _cffi_requests is not None:
+            data, final = _cffi_get_bytes(url, headers, limit + 1, timeout)
+        else:
+            raise
     if len(data) > limit: raise ValueError('page too large')
     return data.decode('utf8','replace'), final
 
@@ -90,8 +137,14 @@ def fetch_json(url, referer=None, limit=2_000_000, timeout=15):
     headers = {'User-Agent': UA, 'Accept': 'application/json,*/*'}
     if referer: headers['Referer'] = referer
     opener = urllib.request.build_opener(PublicRedirect())
-    with opener.open(urllib.request.Request(url, headers=headers), timeout=timeout) as response:
-        data = response.read(limit + 1)
+    try:
+        with opener.open(urllib.request.Request(url, headers=headers), timeout=timeout) as response:
+            data = response.read(limit + 1)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 429, 503) and _cffi_requests is not None:
+            data, _ = _cffi_get_bytes(url, headers, limit + 1, timeout)
+        else:
+            raise
     if len(data) > limit: raise ValueError('response too large')
     if data[:2] == b'\x1f\x8b':
         try: data = gzip.decompress(data)

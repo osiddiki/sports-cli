@@ -36,7 +36,7 @@ from collections import OrderedDict
 from http import HTTPStatus
 from typing import NamedTuple
 
-from . import app, hosteddb, ppv, providers, relay, remote, replays, smart_search, tv, webauth
+from . import app, checks, hosteddb, ppv, providers, relay, remote, replays, smart_search, tv, webauth
 
 PORT = 8765
 MIN_VISIBLE = 5
@@ -72,7 +72,8 @@ _API = (
     Api('api/replay_leagues', SESSION, lambda web, query: web.replay_leagues()),
     Api('api/replays', SESSION, lambda web, query: web.replays_list(query.get('league', 'nba'))),
     Api('api/search', SESSION, lambda web, query: web.search(query.get('q', ''))),
-    Api('api/sources', SESSION, lambda web, query: {'sources': web.listing(query).rows()}),
+    Api('api/sources', SESSION, lambda web, query: web.sources_payload(query)),
+    Api('api/check', SESSION, lambda web, query: web.check_batch(query)),
     Api('api/play', SESSION, lambda web, query: web.play(query)),
     Api('api/app/view', SESSION, lambda web, query: web.screen().view()),
     Api('api/app/key', SESSION, lambda web, query: web.screen().key(query['k'], query.get('text'))),
@@ -437,7 +438,8 @@ class Web:
         else:
             name = f"g:{query['league']}:{query['game']}"
         with self.lock: found = self.listings.get(name)
-        if found and (query.get('refresh') != '1'): return found
+        stale = found is not None and self.stateless and found.live and (time.monotonic() - found.created > 120)
+        if found and not stale and (query.get('refresh') != '1'): return found
         live = True
         if name.startswith('c:'):
             channel = next((item for item in self.directory() if item.name == query['channel']), None)
@@ -472,23 +474,80 @@ class Web:
         else:
             game = self._lookup_game(query['league'], query['game'])
             if game is None: raise KeyError('unknown game; reload the schedule')
-            feeds, _ = app.fetch_feeds(game, dict(self.config))
+            feeds, _ = app.fetch_feeds(game, dict(self.config), timeout=6 if self.stateless else None)
             feeds = [feed for feed in feeds if feed.kind != 'web']
         found = Listing(feeds, live=live)
         with self.lock:
             self.listings[name] = found
             if len(self.listings) > 40: self.listings.pop(next(iter(self.listings)))
         if live:
-            waiting = []
-            for index, feed in enumerate(feeds[:80]):
-                if feed.kind in ('sf', 'direct', 'candidate'):
-                    found.checks[index] = ('checking', None, None)
-                    job = self.checks.submit(self.check, found, index)
-                    if self.stateless:
-                        waiting.append(job)
-            if waiting:
-                concurrent.futures.wait(waiting, timeout=3)
+            if self.stateless:
+                self._hydrate_checks(found)
+            else:
+                for index, feed in enumerate(feeds[:80]):
+                    if feed.kind in ('ppv', 'sf', 'direct', 'candidate'):
+                        found.checks[index] = ('checking', None, None)
+                        self.checks.submit(self.check, found, index)
         return found
+
+    def _hydrate_checks(self, found):
+        if self.store is None or not hasattr(self.store, 'get_checks'):
+            return
+        hashes = {index: checks.key(feed) for index, feed in enumerate(found.feeds[:80])}
+        cached = self.store.get_checks(hashes.values())
+        for index, digest in hashes.items():
+            if digest in cached:
+                found.checks[index] = cached[digest]
+
+    def _pending_indices(self, found):
+        """Indices needing client-driven checks in stateless mode, fastest kinds first."""
+        if not found.live:
+            return []
+        priority = {'ppv': 0, 'sf': 1, 'direct': 2, 'candidate': 3}
+        pending = [
+            (priority[feed.kind], index)
+            for index, feed in enumerate(found.feeds[:60])
+            if feed.kind in priority and index not in found.checks
+        ]
+        pending.sort()
+        return [index for _, index in pending]
+
+    def sources_payload(self, query):
+        found = self.listing(query)
+        payload = {'sources': found.rows()}
+        if self.stateless and found.live:
+            self._hydrate_checks(found)
+            payload['sources'] = found.rows()
+            payload['pending'] = self._pending_indices(found)
+        return payload
+
+    def check_batch(self, query):
+        """Check up to 6 sources synchronously in a stateless-friendly batch and persist verdicts."""
+        found = self.listing(query)
+        raw_indices = str(query.get('indices', '')).split(',')
+        batch = []
+        for token in raw_indices:
+            token = token.strip()
+            if not token.isdigit():
+                continue
+            idx = int(token)
+            if 0 <= idx < len(found.feeds) and idx not in batch:
+                batch.append(idx)
+            if len(batch) >= 6:
+                break
+        if batch:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(batch)) as pool:
+                futures = [pool.submit(self.check, found, idx) for idx in batch]
+                concurrent.futures.wait(futures, timeout=12)
+            if self.store is not None and hasattr(self.store, 'put_checks'):
+                entries = {}
+                for idx in batch:
+                    verdict = found.checks.get(idx)
+                    if verdict and verdict[0] not in ('', 'checking', 'n/a'):
+                        entries[checks.key(found.feeds[idx])] = verdict
+                if entries:
+                    self.store.put_checks(entries)
+        return {'sources': found.rows(), 'checked': batch}
 
     def check(self, found, index):
         try:
@@ -634,10 +693,16 @@ class Web:
                 return self.rewrite(data.decode('utf8', 'replace'), url, headers), 'application/vnd.apple.mpegurl'
             try: return ppv.unwrap_segment(data), 'video/mp2t'
             except ValueError: return data, 'application/octet-stream'
-        data = relay._download(url, headers=headers, timeout=20)
+        try:
+            data = relay._download(url, headers=headers, timeout=20)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (403, 429, 503) and ppv.available():
+                data = ppv.fetch(url, headers, timeout=20)
+            else:
+                raise
         if data.lstrip()[:7] == b'#EXTM3U':
             return self.rewrite(data.decode('utf8', 'replace'), url, headers), 'application/vnd.apple.mpegurl'
-        try: return relay.unwrap_segment(data), 'video/mp2t'
+        try: return ppv.unwrap_segment(data), 'video/mp2t'
         except ValueError: return data, 'application/octet-stream'
 
     def rewrite(self, text, base, headers, *, allow_local=False):
@@ -1297,6 +1362,8 @@ a>button{pointer-events:none}
 <script>
 const view = document.getElementById('view'), statusLine = document.getElementById('status'), video = document.getElementById('video'), playerWrap = document.getElementById('player-wrap'), jumpLiveBtn = document.getElementById('jump-live');
 let hls = null, timer = null, channels = null, replayLeagues = null, leaguesCache = null, showFailed = false, sideFilter = 'all', route = 0;
+let currentRows = [], currentQuery = '', currentIsLive = true, checkInFlight = false, checkProgress = '', triedSources = new Set();
+let autoFailovers = 0, stallTimer = null;
 const SHORT_LEAGUE = {
   nba: 'NBA', wnba: 'WNBA', ncaam: 'NCAAM', ncaaw: 'NCAAW',
   nfl: 'NFL', ncaaf: 'NCAAF', mlb: 'MLB', nhl: 'NHL',
@@ -1348,7 +1415,11 @@ function cancelRetry(session) {
   session.retryTimer = null;
   session.probing = false;
 }
+function stopWatchdog() {
+  if (stallTimer) { clearInterval(stallTimer); stallTimer = null; }
+}
 function stop() {
+  stopWatchdog();
   cancelRetry(playback);
   playback = null;
   activeSourceIdx = null;
@@ -1389,16 +1460,115 @@ function formatTime(iso) {
   return new Date(iso).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
 }
 
-function retryPlayback(session, restart) {
+function nextFallbackSource(excludeIdx) {
+  if (!currentRows.length) return null;
+  const activeRow = currentRows.find(r => r.i === excludeIdx);
+  const preferredSide = activeRow && activeRow.side && activeRow.side !== '-' ? activeRow.side : null;
+  const candidates = currentRows.filter(r =>
+    r.i !== excludeIdx && !r.failed && !triedSources.has(r.i) &&
+    (sideFilter === 'all' || r.side === sideFilter)
+  );
+  if (!candidates.length) return null;
+  if (preferredSide) {
+    const sameSideOk = candidates.find(r => r.ok && r.side === preferredSide);
+    if (sameSideOk) return sameSideOk;
+    const sameSide = candidates.find(r => r.side === preferredSide);
+    if (sameSide) return sameSide;
+  }
+  return candidates.find(r => r.ok) || candidates[0];
+}
+
+function failoverPlayback(session, reason) {
+  if (playback !== session || session.userPaused) return false;
+  if (currentIsLive && autoFailovers < 4) {
+    const next = nextFallbackSource(activeSourceIdx);
+    if (next) {
+      autoFailovers++;
+      const badRow = currentRows.find(r => r.i === activeSourceIdx);
+      if (badRow) { badRow.failed = true; badRow.ok = false; badRow.status = 'Not working'; }
+      say(`${reason} Switching to ${next.name}...`);
+      play(currentQuery, next.i, null, currentIsLive, true);
+      return true;
+    }
+  }
+  return false;
+}
+
+function startWatchdog(session) {
+  stopWatchdog();
+  session.lastTime = video.currentTime || 0;
+  session.lastProgressAt = Date.now();
+  session.stallStage = 0;
+  stallTimer = setInterval(() => {
+    if (playback !== session || session.userPaused || video.ended || !session.url) return;
+    const now = Date.now();
+    const cur = video.currentTime || 0;
+    if (cur > session.lastTime + 0.05) {
+      session.lastTime = cur;
+      session.lastProgressAt = now;
+      if (session.stallStage > 0) {
+        session.stallStage = 0;
+        say('Playing' + (session.note ? '. ' + session.note : '.'));
+      }
+      if (session.healthySince == null) session.healthySince = cur;
+      if (cur - session.healthySince >= 12) {
+        session.retries = 0;
+        session.fragErrors = 0;
+        autoFailovers = 0;
+      }
+      return;
+    }
+    const stalledMs = now - session.lastProgressAt;
+    if (stalledMs < 4000) return;
+    if (session.stallStage === 0) {
+      session.stallStage = 1;
+      say('Buffering... nudging stream.');
+      try {
+        if (hls) {
+          if (hls.liveSyncPosition && cur > 0 && hls.liveSyncPosition - cur > 12) {
+            video.currentTime = hls.liveSyncPosition;
+          }
+          hls.startLoad();
+        } else if (video.readyState < 3) {
+          requestPlayback(session);
+        }
+      } catch (e) {}
+    } else if (stalledMs >= 8000 && session.stallStage === 1) {
+      session.stallStage = 2;
+      session.healthySince = null;
+      say('Stream froze. Reconnecting...');
+      session.restarting = true;
+      try {
+        if (hls) { clearHls(); startHls(session); }
+        else { video.load(); }
+      } finally {
+        session.restarting = false;
+      }
+      requestPlayback(session);
+    } else if (stalledMs >= 13000) {
+      if (!failoverPlayback(session, 'Stream stalled.')) {
+        retryPlayback(session, true);
+      }
+    }
+  }, 1500);
+}
+
+function retryPlayback(session, restart, fastFail) {
   if (playback !== session || session.userPaused) return;
+  if (fastFail && failoverPlayback(session, 'Source blocked or failed.')) return;
   if (session.probing) {
     cancelRetry(session);
     restart = true;
   }
   if (session.retryTimer) return;
-  if (session.retries >= 5) { say('The stream stopped. Try another source.'); return; }
-  const delay = 500 * (2 ** session.retries++);
+  if (session.retries >= 2 && failoverPlayback(session, 'Stream stopped.')) return;
+  if (session.retries >= 5) {
+    say('The stream stopped. Try another source.');
+    return;
+  }
+  const delay = 400 * (2 ** session.retries++);
   session.healthySince = null;
+  session.lastProgressAt = Date.now();
   say('Stream interrupted. Reconnecting...');
   session.retryTimer = setTimeout(() => {
     session.retryTimer = null;
@@ -1410,7 +1580,7 @@ function retryPlayback(session, restart) {
         session.retryTimer = null;
         session.probing = false;
         if (video.currentTime < position + 0.25) retryPlayback(session, true);
-      }, 5000);
+      }, 4500);
       hls.startLoad();
       return;
     }
@@ -1427,12 +1597,42 @@ function retryPlayback(session, restart) {
 
 function startHls(session) {
   const Hls = session.Hls;
-  const player = hls = new Hls({liveSyncDurationCount: 3});
+  const player = hls = new Hls({
+    liveSyncDurationCount: 3,
+    liveMaxLatencyDurationCount: 8,
+    lowLatencyMode: false,
+    maxBufferLength: 20,
+    maxMaxBufferLength: 40,
+    maxBufferHole: 0.5,
+    manifestLoadingTimeOut: 10000,
+    manifestLoadingMaxRetry: 2,
+    levelLoadingTimeOut: 10000,
+    levelLoadingMaxRetry: 2,
+    fragLoadingTimeOut: 12000,
+    fragLoadingMaxRetry: 2,
+    fragLoadingRetryDelay: 500
+  });
+  session.fragErrors = 0;
+  player.on(Hls.Events.FRAG_LOADED, () => {
+    if (hls === player) session.fragErrors = 0;
+  });
   player.on(Hls.Events.ERROR, (_, error) => {
-    if (hls !== player || !error.fatal) return;
-    const restart = error.type !== Hls.ErrorTypes.NETWORK_ERROR ||
+    if (hls !== player) return;
+    const code = error && error.response ? error.response.code : 0;
+    const is403 = code === 403 || code === 401;
+    if (!error.fatal) {
+      if (is403) {
+        session.fragErrors = (session.fragErrors || 0) + 1;
+        if (session.fragErrors >= 2) retryPlayback(session, true, true);
+      } else if (error.details === Hls.ErrorDetails.FRAG_LOAD_ERROR || error.details === Hls.ErrorDetails.FRAG_LOAD_TIMEOUT) {
+        session.fragErrors = (session.fragErrors || 0) + 1;
+        if (session.fragErrors >= 3) retryPlayback(session, false, false);
+      }
+      return;
+    }
+    const restart = error.type !== Hls.ErrorTypes.NETWORK_ERROR || is403 ||
       error.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR || error.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT;
-    retryPlayback(session, restart);
+    retryPlayback(session, restart, is403);
   });
   player.loadSource(session.url);
   player.attachMedia(video);
@@ -1542,37 +1742,94 @@ async function searchView(initial) {
 async function sources(query, title, tab, isLive = true) {
   frame(title, true, tab); stop();
   sideFilter = 'all';
+  currentQuery = query;
+  currentIsLive = isLive;
+  currentRows = [];
+  checkInFlight = false;
+  checkProgress = '';
+  triedSources = new Set();
+  autoFailovers = 0;
   view.innerHTML = '<div class="list"><div class="empty">Finding sources...</div></div>';
   const mine = route;
+
+  const renderRows = rows => {
+    if (mine !== route) return;
+    currentRows = rows;
+    const hidden = rows.filter(r => r.hidden).length;
+    const sides = new Set(rows.map(r => r.side).filter(s => s && s !== '-'));
+    let visible = rows.filter(r => showFailed || !r.hidden);
+    if (sideFilter !== 'all') visible = visible.filter(r => r.side === sideFilter);
+    const cls = s => s.startsWith('Smooth') || s.startsWith('OK') ? 'OK' : s.startsWith('May lag') ? 'lag' : /Failed|HTTP|Not working/.test(s) ? 'fail' : '';
+    const controls = `<div class="bar"><button onclick="refresh(true)">Refresh</button>${sides.size > 1 ? `<button class="${sideFilter === 'all' ? 'on' : ''}" onclick="sideFilter='all';redrawSources()">All</button>${[...sides].map(s => `<button class="${sideFilter === s ? 'on' : ''}" onclick="sideFilter='${esc(s)}';redrawSources()">${esc(s)}</button>`).join('')}` : ''}${checkProgress ? `<span class="muted" style="margin:0 4px">${esc(checkProgress)}</span>` : ''}<span class="spacer"></span>${isLive ? `<button class="${backupEnabled ? 'on' : ''}" onclick="toggleBackup()">Backup ${backupEnabled ? 'on' : 'off'}</button>` : ''}</div>`;
+    view.innerHTML = controls
+      + '<div class="list">'
+      + (visible.length ? visible.map((r, i) => `<button class="row ${activeSourceIdx === r.i ? 'active' : ''}" data-source-idx="${r.i}" onclick="play(${esc(JSON.stringify(query))}, ${r.i}, this, ${isLive}, false)"><span class="main-col"><span class="idx">${i + 1}</span><span class="t">${esc(r.name)}</span></span><span class="s"><span class="${cls(r.status)}">${esc(r.status)}</span> · ${esc(r.quality)}${r.side !== '-' ? ' · ' + esc(r.side) : ''}${r.detail ? ' · ' + esc(r.detail) : ''}</span></button>`).join('') : '<div class="empty">No sources found yet. Try again closer to start time.</div>')
+      + '</div>'
+      + (hidden ? `<button class="foot-btn" onclick="showFailed=!showFailed;redrawSources()">${showFailed ? 'Hide' : 'Show'} ${hidden} failed</button>` : '');
+  };
+
+  const runChecks = async pending => {
+    if (!pending || !pending.length || checkInFlight) return;
+    checkInFlight = true;
+    const total = pending.length;
+    let done = 0;
+    const batches = [];
+    for (let k = 0; k < pending.length; k += 4) batches.push(pending.slice(k, k + 4));
+    checkProgress = `Checking 0/${total}...`;
+    renderRows(currentRows);
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < batches.length && mine === route) {
+        const batch = batches[cursor++];
+        try {
+          const res = await api('api/check?' + query + '&indices=' + batch.join(','));
+          if (mine !== route) return;
+          done += batch.length;
+          checkProgress = done < total ? `Checking ${done}/${total}...` : '';
+          if (res && res.sources) renderRows(res.sources);
+        } catch (e) {
+          done += batch.length;
+          checkProgress = done < total ? `Checking ${done}/${total}...` : '';
+        }
+      }
+    };
+    await Promise.all([worker(), worker()]);
+    checkInFlight = false;
+    checkProgress = '';
+    if (mine === route) renderRows(currentRows);
+  };
+
   const draw = async (forceRefresh = false) => {
     if (mine !== route) return;
     let data;
     try { data = await api('api/sources?' + query + (forceRefresh ? '&refresh=1' : '')); } catch (e) { view.innerHTML = '<div class="list"><div class="empty">Could not find sources: ' + esc(e.message) + '</div></div>'; return; }
     if (mine !== route) return;
-    const rows = data.sources, hidden = rows.filter(r => r.hidden).length;
-    const sides = new Set(rows.map(r => r.side).filter(s => s && s !== '-'));
-    let visible = rows.filter(r => showFailed || !r.hidden);
-    if (sideFilter !== 'all') visible = visible.filter(r => r.side === sideFilter);
-    const cls = s => s.startsWith('Smooth') || s.startsWith('OK') ? 'OK' : s.startsWith('May lag') ? 'lag' : /Failed|HTTP/.test(s) ? 'fail' : '';
-    const controls = `<div class="bar"><button onclick="refresh(true)">Refresh</button>${sides.size > 1 ? `<button class="${sideFilter === 'all' ? 'on' : ''}" onclick="sideFilter='all';refresh()">All</button>${[...sides].map(s => `<button class="${sideFilter === s ? 'on' : ''}" onclick="sideFilter='${esc(s)}';refresh()">${esc(s)}</button>`).join('')}` : ''}<span class="spacer"></span>${isLive ? `<button class="${backupEnabled ? 'on' : ''}" onclick="toggleBackup()">Backup ${backupEnabled ? 'on' : 'off'}</button>` : ''}</div>`;
-    view.innerHTML = controls
-      + '<div class="list">'
-      + (visible.length ? visible.map((r, i) => `<button class="row ${activeSourceIdx === r.i ? 'active' : ''}" onclick="play(${esc(JSON.stringify(query))}, ${r.i}, this, ${isLive})"><span class="main-col"><span class="idx">${i + 1}</span><span class="t">${esc(r.name)}</span></span><span class="s"><span class="${cls(r.status)}">${esc(r.status)}</span> · ${esc(r.quality)}${r.side !== '-' ? ' · ' + esc(r.side) : ''}${r.detail ? ' · ' + esc(r.detail) : ''}</span></button>`).join('') : '<div class="empty">No sources found yet. Try again closer to start time.</div>')
-      + '</div>'
-      + (hidden ? `<button class="foot-btn" onclick="showFailed=!showFailed;refresh()">${showFailed ? 'Hide' : 'Show'} ${hidden} failed</button>` : '');
-    if (rows.some(r => r.status === 'Checking')) timer = setTimeout(() => draw(false), 2000);
+    const rows = data.sources || [];
+    renderRows(rows);
+    if (data.pending && data.pending.length) {
+      runChecks(data.pending);
+    } else if (rows.some(r => /^Checking/i.test(r.status))) {
+      timer = setTimeout(() => draw(false), 2000);
+    }
   };
-  window.refresh = (force = false) => { clearTimeout(timer); draw(force); };
-  window.toggleBackup = () => { backupEnabled = !backupEnabled; writePreference('backup', backupEnabled ? '1' : '0'); refresh(); };
+  window.redrawSources = () => renderRows(currentRows);
+  window.refresh = (force = false) => { clearTimeout(timer); checkInFlight = false; checkProgress = ''; draw(force); };
+  window.toggleBackup = () => { backupEnabled = !backupEnabled; writePreference('backup', backupEnabled ? '1' : '0'); redrawSources(); };
   draw(false);
 }
 
-async function play(query, i, button, isLive = true) {
-  stop(); activeSourceIdx = i;
+async function play(query, i, button, isLive = true, isAuto = false) {
+  stop();
+  activeSourceIdx = i;
+  if (!isAuto) { triedSources = new Set(); autoFailovers = 0; }
+  triedSources.add(i);
+  const rowEl = button || view.querySelector(`.row[data-source-idx="${i}"]`);
+  const rowMeta = currentRows.find(r => r.i === i);
+  const label = (rowEl && rowEl.querySelector('.t') && rowEl.querySelector('.t').textContent) || (rowMeta && rowMeta.name) || ('source ' + (i + 1));
   Array.prototype.forEach.call(view.querySelectorAll('.row'), el => el.classList.remove('active'));
-  button.classList.add('active');
-  say('Opening ' + button.querySelector('.t').textContent + '...');
-  const session = playback = {retries: 0, userPaused: false, restarting: false};
+  if (rowEl) rowEl.classList.add('active');
+  say((isAuto ? 'Switching to ' : 'Opening ') + label + '...');
+  const session = playback = {retries: 0, fragErrors: 0, stallStage: 0, userPaused: false, restarting: false, lastTime: 0, lastProgressAt: Date.now()};
   try {
     const urlPath = 'api/play?' + query + '&i=' + i + (isLive && !backupEnabled ? '&backup=0' : '');
     const [data, Hls] = await Promise.all([api(urlPath), browserHls()]);
@@ -1597,16 +1854,22 @@ async function play(query, i, button, isLive = true) {
     else { say('This browser cannot play HLS video.'); return; }
     jumpLiveBtn.style.display = (isLive && !progressive) ? 'inline-flex' : 'none';
     playerWrap.style.display = 'block';
+    startWatchdog(session);
     requestPlayback(session);
     scrollTo({top: 0, behavior: 'smooth'});
   } catch (e) {
-    if (playback === session) { say(e.message + ' Try another source.'); refresh(); }
+    if (playback !== session) return;
+    if (rowMeta) { rowMeta.failed = true; rowMeta.ok = false; rowMeta.status = 'Not working'; }
+    if (window.redrawSources) window.redrawSources();
+    if (!failoverPlayback(session, label + ' failed.')) {
+      say(e.message + ' Try another source.');
+    }
   }
 }
 video.addEventListener('error', () => {
   if (!playback || !playback.url || hls || !video.error) return;
-  if (video.error.code === MediaError.MEDIA_ERR_NETWORK) retryPlayback(playback, true);
-  else say('The player stopped. Try another source.');
+  if (video.error.code === MediaError.MEDIA_ERR_NETWORK) retryPlayback(playback, true, false);
+  else if (!failoverPlayback(playback, 'Playback error.')) say('The player stopped. Try another source.');
 });
 video.addEventListener('pause', () => {
   if (!playback || !playback.started || playback.restarting || video.ended || video.error) return;
@@ -1614,18 +1877,31 @@ video.addEventListener('pause', () => {
   cancelRetry(playback);
 });
 video.addEventListener('play', () => {
-  if (playback) playback.userPaused = false;
+  if (playback) {
+    playback.userPaused = false;
+    playback.lastProgressAt = Date.now();
+  }
 });
 video.addEventListener('playing', () => {
   if (!playback || !playback.url) return;
   playback.started = true;
   playback.userPaused = false;
+  playback.lastProgressAt = Date.now();
+  playback.stallStage = 0;
   say('Playing' + (playback.note ? '. ' + playback.note : '.'));
 });
 video.addEventListener('timeupdate', () => {
-  if (!playback || !playback.retries || video.paused) return;
+  if (!playback || video.paused) return;
+  if (video.currentTime > (playback.lastTime || 0) + 0.05) {
+    playback.lastTime = video.currentTime;
+    playback.lastProgressAt = Date.now();
+  }
+  if (!playback.retries) return;
   if (playback.healthySince == null) playback.healthySince = video.currentTime;
-  if (video.currentTime - playback.healthySince >= 15) playback.retries = 0;
+  if (video.currentTime - playback.healthySince >= 12) {
+    playback.retries = 0;
+    playback.fragErrors = 0;
+  }
 });
 
 function go() {

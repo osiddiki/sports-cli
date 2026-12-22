@@ -781,16 +781,26 @@ def feed_tasks(game, config):
     return tasks
 
 
-def fetch_feeds(game, config):
+def fetch_feeds(game, config, *, timeout=None):
     out, errors = [], []
     tasks = feed_tasks(game, config)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-        futures = [(name, pool.submit(fn)) for name, fn in tasks]
-        for name, future in futures:
-            try:
-                out.extend(future.result())
-            except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as e:
-                errors.append(f'{name}: {type(e).__name__}')
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks))
+    try:
+        futures = {pool.submit(fn): name for name, fn in tasks}
+        pending = set(futures)
+        try:
+            for future in concurrent.futures.as_completed(futures, timeout=timeout):
+                pending.discard(future)
+                name = futures[future]
+                try:
+                    out.extend(future.result())
+                except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as e:
+                    errors.append(f'{name}: {type(e).__name__}')
+        except concurrent.futures.TimeoutError:
+            for future in pending:
+                errors.append(f'{futures[future]}: TimeoutError')
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return same_stream_once(out), errors
 
 
@@ -988,6 +998,10 @@ def quick_probe_feed(feed):
     try:
         if feed.kind == 'sf':
             url, headers = resolve_streamfree(feed, timeout=4)
+        elif feed.kind == 'ppv':
+            if not ppv.available():
+                return None
+            url, headers = ppv.resolve_embed(feed.url, timeout=5)
         elif feed.kind == 'direct':
             url, headers = feed.url, feed.headers
         elif feed.kind == 'candidate':
@@ -1002,6 +1016,10 @@ def quick_probe_feed(feed):
                 source = Feed(feed.source, feed.label, feed.side, found['url'], 'sf',
                               metadata={key:found[key] for key in ('key','quality','variant','category')})
                 url, headers = resolve_streamfree(source, timeout=4)
+            elif found['kind'] == 'ppv':
+                if not ppv.available():
+                    return None
+                url, headers = ppv.resolve_embed(found['url'], timeout=5)
             elif found['kind'] == 'direct':
                 ref = found['referer']; parts = urllib.parse.urlsplit(ref)
                 url = found['url']

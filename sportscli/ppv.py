@@ -4,6 +4,9 @@ from __future__ import annotations
 import base64
 import re
 import struct
+import threading
+import types
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -20,6 +23,20 @@ USER_AGENT = (
 )
 _URL_RE = re.compile(rb'https://[a-z0-9.-]+/secure/[^\x00-\x1f\s"\']+?index\.m3u8')
 _ROT94_SHIFT = 71
+_SESSION_LOCAL = threading.local()
+
+
+def _http_client():
+    """Thread-local Chrome TLS session for keep-alive reuse; respects mocked _cffi_requests."""
+    if _cffi_requests is None:
+        return None
+    if not isinstance(_cffi_requests, types.ModuleType) or not hasattr(_cffi_requests, 'Session'):
+        return _cffi_requests
+    session = getattr(_SESSION_LOCAL, 'session', None)
+    if session is None:
+        session = _cffi_requests.Session()
+        _SESSION_LOCAL.session = session
+    return session
 
 
 def available() -> bool:
@@ -185,20 +202,41 @@ def resolve_embed(embed_url: str, timeout: int = 15) -> tuple[str, dict[str, str
     origin, path = _embed_parts(embed_url)
     referer = f'{origin}/embed/{path}'
     payload = encode_fetch_body(path)
-    req = urllib.request.Request(
-        f'{origin}/fetch',
-        data=payload,
-        headers={
-            'Content-Type': 'application/octet-stream',
-            'Origin': origin,
-            'Referer': referer,
-            'User-Agent': USER_AGENT,
-        },
-        method='POST',
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as response:
-        island = response.headers.get('island', '')
-        body = response.read(65536)
+    req_headers = {
+        'Content-Type': 'application/octet-stream',
+        'Origin': origin,
+        'Referer': referer,
+        'User-Agent': USER_AGENT,
+    }
+    client = _http_client()
+    if client is not None:
+        response = client.post(
+            f'{origin}/fetch',
+            data=payload,
+            headers=req_headers,
+            impersonate='chrome',
+            allow_redirects=False,
+            timeout=timeout,
+        )
+        try:
+            if response.status_code >= 400:
+                raise urllib.error.HTTPError(
+                    f'{origin}/fetch', response.status_code,
+                    f'upstream returned HTTP {response.status_code}', None, None)
+            island = response.headers.get('island', '')
+            body = bytes(response.content)[:65536]
+        finally:
+            response.close()
+    else:
+        req = urllib.request.Request(
+            f'{origin}/fetch',
+            data=payload,
+            headers=req_headers,
+            method='POST',
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            island = response.headers.get('island', '')
+            body = response.read(65536)
     stream_url = decrypt_stream_url(island, body)
     if not providers.public_url(stream_url, any_port=True, require_dns=True):
         raise ValueError('non-public PPV stream URL rejected')
@@ -213,14 +251,15 @@ def resolve_embed(embed_url: str, timeout: int = 15) -> tuple[str, dict[str, str
 
 def fetch(url: str, headers: dict[str, str] | None = None, timeout: int = 20, limit: int = relay.MAX_SEGMENT) -> bytes:
     """Fetch a PPV playlist or segment with Chrome TLS impersonation and SSRF checks."""
-    if _cffi_requests is None:
+    client = _http_client()
+    if client is None:
         return relay._download(url, headers=headers, timeout=timeout, limit=limit)
     current = url
     req_headers = dict(headers or {})
     for _ in range(6):
         if not providers.public_url(current, any_port=True, require_dns=True):
             raise ValueError('non-public proxy target rejected')
-        response = _cffi_requests.get(
+        response = client.get(
             current,
             headers=req_headers,
             impersonate='chrome',
@@ -237,7 +276,8 @@ def fetch(url: str, headers: dict[str, str] | None = None, timeout: int = 20, li
                 current = urllib.parse.urljoin(current, location)
                 continue
             if status >= 400:
-                raise ValueError(f'upstream returned HTTP {status}')
+                raise urllib.error.HTTPError(
+                    current, status, f'upstream returned HTTP {status}', None, None)
             chunks = bytearray()
             for chunk in response.iter_content(chunk_size=65536):
                 chunks.extend(chunk)

@@ -71,6 +71,15 @@ class PageLayoutTests(unittest.TestCase):
         self.assertIn('outline:2px solid', web.PAGE)
         self.assertIn('prefers-reduced-motion:reduce', web.PAGE)
 
+    def test_checking_ellipsis_watchdog_and_auto_failover_present(self):
+        self.assertIn('/^Checking/i.test', web.PAGE)
+        self.assertNotIn("r.status === 'Checking'", web.PAGE)
+        self.assertIn('api/check?', web.PAGE)
+        self.assertIn('startWatchdog', web.PAGE)
+        self.assertIn('failoverPlayback', web.PAGE)
+        self.assertIn('nextFallbackSource', web.PAGE)
+        self.assertIn('maxBufferLength', web.PAGE)
+
 
 class TicketTests(unittest.TestCase):
     def test_ticket_round_trip_hides_the_upstream_url(self):
@@ -224,6 +233,103 @@ class PublicHostTests(unittest.TestCase):
         found = other_page._lookup_replay('rid1')
         self.assertIsNotNone(found)
         self.assertEqual(found.title, 'A vs B')
+
+    def test_stateless_sources_returns_pending_and_check_persists_across_instances(self):
+        start = __import__('datetime').datetime.now(__import__('datetime').timezone.utc)
+        game = app.Game('g-nba', 'Bulls at Heat', start, 'Heat', 'Bulls', 'Heat', 'Bulls', [], 'nba', state='live')
+        self.page._remember_game('nba', game)
+        feeds = [
+            app.Feed('NTV', 'Dead | 720p', url='https://cdn.example/dead.m3u8', kind='direct'),
+            app.Feed('PPV', 'HD', 'home', url='https://cdn.example/embed/heat', kind='ppv'),
+            app.Feed('Monster', 'Server 1 | 1080p', url='https://cdn.example/ok.m3u8', kind='direct'),
+        ]
+
+        def fake_probe(feed):
+            if feed.kind == 'ppv':
+                return {'height': 1080, 'speed': 3.5}
+            if 'ok.m3u8' in feed.url:
+                return {'height': 720, 'speed': 2.5}
+            raise __import__('urllib.error', fromlist=['HTTPError']).HTTPError(feed.url, 403, 'Forbidden', None, None)
+
+        with mock.patch.object(app, 'fetch_feeds', return_value=(feeds, [])), \
+             mock.patch.object(app, 'quick_probe_feed', side_effect=fake_probe):
+            status, _headers, body = call(self.wsgi, 'GET', '/api/sources?league=nba&game=g-nba', self.https())
+            self.assertEqual(status, 200)
+            initial = json.loads(body)
+            # PPV is prioritized first for checking, and nothing is left stuck on Checking…
+            self.assertEqual(initial['pending'], [1, 0, 2])
+            self.assertFalse(any(row['status'].startswith('Checking') for row in initial['sources']))
+
+            status, _headers, body = call(
+                self.wsgi, 'GET', '/api/check?league=nba&game=g-nba&indices=1,0,2', self.https())
+            self.assertEqual(status, 200)
+            checked = json.loads(body)
+            self.assertEqual(checked['checked'], [1, 0, 2])
+            self.assertEqual(checked['sources'][0]['i'], 1)
+            self.assertTrue(checked['sources'][0]['ok'])
+            self.assertEqual(checked['sources'][0]['quality'], '1080p')
+            self.assertEqual(checked['sources'][-1]['i'], 0)
+            self.assertTrue(checked['sources'][-1]['failed'])
+
+            # Second stateless instance sees persisted check verdicts without re-checking.
+            other, other_page, _links = web.start(
+                {'web_token': TOKEN}, host='127.0.0.1', port=0, directory=tempfile.mkdtemp(),
+                behind_proxy=True, stateless=True, proxy_secret=SECRET, bind=False,
+                public_host=True, store=hosteddb.Store())
+            self.addCleanup(other_page.close)
+            status, _headers, body = call(other, 'GET', '/api/sources?league=nba&game=g-nba', self.https())
+            self.assertEqual(status, 200)
+            second = json.loads(body)
+            self.assertEqual(second['pending'], [])
+            self.assertEqual(second['sources'][0]['i'], 1)
+            self.assertTrue(second['sources'][0]['ok'])
+            self.assertTrue(second['sources'][-1]['failed'])
+
+        # Persisted check cache must never contain raw URLs.
+        stored = hosteddb._MEMORY['meta'].get('source_checks', '')
+        self.assertNotIn('cdn.example', stored)
+        self.assertNotIn('heat', stored)
+
+    def test_proxy_falls_back_to_chrome_tls_on_403(self):
+        import socket
+        import urllib.error
+        url = 'https://cdn.example/live/index.m3u8'
+        headers = {'Referer': 'https://ntv.example/watch'}
+        playlist = b'#EXTM3U\n#EXTINF:4,\nseg.ts\n'
+        with mock.patch.object(socket, 'getaddrinfo', side_effect=dns), \
+             mock.patch.object(web.relay, '_download', side_effect=urllib.error.HTTPError(url, 403, 'Forbidden', None, None)), \
+             mock.patch.object(web.ppv, 'available', return_value=True), \
+             mock.patch.object(web.ppv, 'fetch', return_value=playlist) as cffi_fetch:
+            path = self.page.register(url, headers, '.m3u8')
+            key = path.rsplit('/', 1)[-1].split('.')[0]
+            body, kind = self.page.proxy(key)
+        cffi_fetch.assert_called_once()
+        self.assertEqual(kind, 'application/vnd.apple.mpegurl')
+        self.assertIn(b'/p/', body)
+
+    def test_fetch_feeds_returns_fast_providers_when_one_hangs(self):
+        start = __import__('datetime').datetime.now(__import__('datetime').timezone.utc)
+        game = app.Game('g-fast', 'A at B', start, 'B', 'A', 'B', 'A', [], 'nba', state='live')
+        fast = app.Feed('PPV', 'HD', 'home', url='https://cdn.example/embed/a', kind='ppv')
+
+        def slow():
+            time.sleep(0.6)
+            return [app.Feed('Slow', 'S', url='https://cdn.example/slow', kind='direct')]
+
+        with mock.patch.object(app, 'feed_tasks', return_value=[('Fast', lambda: [fast]), ('Slow', slow)]):
+            feeds, errors = app.fetch_feeds(game, {}, timeout=0.15)
+        self.assertEqual([f.source for f in feeds], ['PPV'])
+        self.assertIn('Slow: TimeoutError', errors)
+
+    def test_quick_probe_feed_checks_ppv_when_cffi_available(self):
+        feed = app.Feed('PPV', 'HD', 'home', url='https://cdn.example/embed/heat', kind='ppv')
+        with mock.patch.object(app.ppv, 'available', return_value=True), \
+             mock.patch.object(app.ppv, 'resolve_embed', return_value=('https://cdn.example/index.m3u8', {'Referer': 'https://cdn.example/embed/heat'})) as resolve, \
+             mock.patch.object(app.grading, 'inspect_stream', return_value={'latency_ms': 120, 'height': 1080, 'speed': 3.2}) as inspect:
+            result = app.quick_probe_feed(feed)
+        resolve.assert_called_once()
+        inspect.assert_called_once()
+        self.assertEqual(result['height'], 1080)
 
 
 class CsrfTests(unittest.TestCase):

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 from . import app, replays
 
@@ -301,6 +302,77 @@ class Store:
             return decode_replay(payload) if payload else None
 
         return _run(read_db, read_mem)
+
+    def get_checks(self, keys, max_age=600):
+        """Load recent check verdicts keyed by hashed feed key (no URLs stored)."""
+        wanted = set(keys)
+        if not wanted:
+            return {}
+        cutoff = time.time() - max_age
+
+        def decode(raw):
+            try:
+                data = json.loads(raw) if isinstance(raw, str) else {}
+            except (ValueError, TypeError):
+                return {}
+            out = {}
+            for k in wanted:
+                item = data.get(k)
+                if (isinstance(item, list) and len(item) == 4
+                        and isinstance(item[0], str)
+                        and isinstance(item[3], (int, float))
+                        and item[3] >= cutoff):
+                    out[k] = (item[0], item[1], item[2])
+            return out
+
+        def read_db(conn):
+            row = conn.execute("select value from sports_meta where name = 'source_checks'").fetchone()
+            return decode(row[0]) if row and row[0] else {}
+
+        def read_mem():
+            raw = _MEMORY['meta'].get('source_checks')
+            return decode(raw) if raw else {}
+
+        return _run(read_db, read_mem)
+
+    def put_checks(self, entries, max_age=600, max_entries=500):
+        """Merge hashed check verdicts into shared state; never store URLs or tokens."""
+        if not entries:
+            return
+        now = time.time()
+        cutoff = now - max_age
+
+        def merge(raw):
+            try:
+                data = json.loads(raw) if isinstance(raw, str) else {}
+            except (ValueError, TypeError):
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            cleaned = {
+                k: v for k, v in data.items()
+                if isinstance(v, list) and len(v) == 4 and isinstance(v[3], (int, float)) and v[3] >= cutoff
+            }
+            for k, verdict in entries.items():
+                status, height, speed = verdict
+                cleaned[k] = [status, height, speed, round(now, 1)]
+            if len(cleaned) > max_entries:
+                ordered = sorted(cleaned.items(), key=lambda pair: pair[1][3], reverse=True)[:max_entries]
+                cleaned = dict(ordered)
+            return json.dumps(cleaned, separators=(',', ':'))
+
+        def write_db(conn):
+            row = conn.execute("select value from sports_meta where name = 'source_checks'").fetchone()
+            encoded = merge(row[0] if row and row[0] else '')
+            conn.execute(
+                "insert into sports_meta (name, value) values ('source_checks', %s) "
+                "on conflict (name) do update set value = excluded.value",
+                (encoded,))
+
+        def write_mem():
+            _MEMORY['meta']['source_checks'] = merge(_MEMORY['meta'].get('source_checks', ''))
+
+        _run(write_db, write_mem)
 
 
 def proxy_secret():
