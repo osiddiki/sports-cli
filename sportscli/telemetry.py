@@ -189,7 +189,7 @@ def report(hours=24):
         kind = row['kind']
         if kind in ('play', 'player_exit', 'relay_switch', 'relay_rebase', 'relay_short_segments', 'relay_skip',
                     'relay_switch_jump', 'relay_repeat', 'relay_lag',
-                    'client_error', 'client_stall', 'client_start', 'screen', 'tv_link', 'web_play'):
+                    'client_error', 'client_stall', 'client_start', 'client_jump', 'client_reconnect', 'client_lighter', 'client_hls_error', 'screen', 'tv_link', 'web_play'):
             detail = ' '.join(f'{k}={v}' for k, v in row.items() if k not in ('t', 'run', 'kind'))
             lines.append(f"{row['t'][5:19].replace('T', ' ')}  {kind:20} {detail}"[:320])
     return '\n'.join(lines[:head] + lines[head:][-200:])  # the summary stays however long the list is

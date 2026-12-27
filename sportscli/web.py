@@ -964,7 +964,7 @@ class Web:
         backups = self.backups(found, index, limit=4, cap=int(query.get('cap') or 0)) if found.live and wanted else []
         pool = concurrent.futures.ThreadPoolExecutor(len(backups)) if backups else None
         pending = [(pool.submit(self.player.resolve_feed, found.feeds[i]), found.feeds[i]) for i in backups] if pool else []
-        note = ''
+        note, merged = '', False
         try:
             recovery = self.player.fallback_from_pending(pending, budget=6) if query.get('recover') == '1' else None
             try:
@@ -988,14 +988,17 @@ class Web:
                 elif pending and not self.stateless:
                     primary_height = found.checks.get(index, (None, None, None))[1] or app.listed_height(feed)
                     backup_heights = {id(found.feeds[i]): found.checks.get(i, (None, None, None))[1] for i in backups}
+                    alone = url
                     url, headers = self.player.merge_backup(
                         url, headers, pending, primary_height=primary_height, backup_heights=backup_heights)
+                    merged = url != alone
                     note = self.player.stream_notes.pop(url, '').strip()
         finally:
             if pool: pool.shutdown(wait=False, cancel_futures=True)
         # The terminal front end starts mpv itself; give it the same cache, retry and stall options as the app.
         options = app.mpv_command('', cache=self.player.cache)[1:-2]
         data = {'url': self.register(url, headers, '.m3u8', allow_local=True), 'note': note, 'mpv': options}
+        if merged: data['merged'] = True
         if self.public_host:
             data['meta'] = {'provider': feed.source, 'kind': feed.kind, 'source_hash': hosted_telemetry.source_hash(feed.url)}
         return data
@@ -2057,8 +2060,10 @@ function watchPlayback(session) {
   if (wireless() || session.progressive) { session.stallTimer = null; return; }
   session.stallTimer = setTimeout(() => {
     session.stallTimer = null;
-    if (!document.hidden) retryPlayback(session, true, true);
-  }, 12000);
+    // A merged stream keeps its place while the server changes source, which can take 12 s. Opening a new
+    // one starts at the live edge, a jump of its own, so the same address is tried once first.
+    if (!document.hidden) retryPlayback(session, true, !session.merged || session.retries > 0);
+  }, session.merged ? 25000 : 12000);
 }
 function jumpLive() {
   seekAsked = Date.now();
@@ -2153,7 +2158,7 @@ function retryPlayback(session, restart, renew = false) {
       chose(session, data);
       session.url = data.url;
       session.tvUrl = data.tv_url;
-      session.note = data.note;
+      session.note = data.note; session.merged = !!data.merged;
     }
     if (!session.isLive && session.started && video.currentTime > 0) session.resumeAt = video.currentTime;
     session.restarting = true;
@@ -2504,7 +2509,8 @@ async function play(query, i, button, isLive = true, revision, key) {
     session.url = data.url;
     session.tvUrl = data.tv_url;
     session.note = data.note; session.meta = data.meta;
-    report('open', {auto: auto, cap: session.cap || 0});
+    session.merged = !!data.merged;
+    report('open', {auto: auto, cap: session.cap || 0, merged: session.merged});
     const progressive = /\.(mp4|m4v|webm|mkv)([?#]|$)/i.test(data.url);
     session.progressive = progressive;
     if (data.subtitles) {
@@ -2696,7 +2702,8 @@ video.addEventListener('playing', function () {
     report('stall', Object.assign({seconds: waited, at: Math.round(video.currentTime)}, streamFacts()));
     if (playback.auto) {
       playback.stalls = (playback.stalls || []).filter(function (t) { return Date.now() - t < 120000; }).concat(Date.now());
-      if (playback.stalls.length >= 2) { playback.stalls = []; lighten(playback, 'stalls'); }
+      // A pause while the server changes source says nothing about this connection.
+      if (playback.stalls.length >= (playback.merged ? 4 : 2)) { playback.stalls = []; lighten(playback, 'stalls'); }
     }
   } }
 });

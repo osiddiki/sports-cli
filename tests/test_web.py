@@ -925,6 +925,16 @@ class WebFeatureParityTests(unittest.TestCase):
         merge_mock.assert_not_called()
         self.assertEqual(out['url'], '/tok/p/abc.m3u8')
 
+    def test_play_says_when_backups_were_merged_so_the_page_waits_out_a_switch(self):
+        w = self.make_web()
+        feeds = [app.Feed(n, n, url=f'https://{n}.example/1.m3u8', kind='direct') for n in 'ab']
+        for merged_url, expected in (('https://merged.example/m.m3u8', True), ('https://cdn.example/main.m3u8', None)):
+            w.listings['c:ESPN'] = web.Listing(feeds, live=True)
+            with patch.object(w.player, 'resolve_feed', return_value=('https://cdn.example/main.m3u8', {})), \
+                 patch.object(w.player, 'merge_backup', return_value=(merged_url, {})), \
+                 patch.object(w, 'register', return_value='/tok/p/abc.m3u8'):
+                self.assertEqual(w.play({'channel': 'ESPN', 'i': '0'}).get('merged'), expected)
+
     def test_play_uses_the_matching_backup_when_the_selected_source_fails(self):
         w = self.make_web()
         primary = app.Feed('Primary', 'Home', side='home', url='https://a.example/main.m3u8', kind='direct')

@@ -130,9 +130,11 @@ def _download(url, referer=None, timeout=15, limit=MAX_SEGMENT, *, headers=None,
         headers = {'User-Agent': UA, 'Referer': referer, 'Origin': f'{origin.scheme}://{origin.netloc}', 'Accept':'*/*'}
     else:
         headers = {'User-Agent': UA, 'Accept': '*/*', **headers}
+    from . import ppv  # imports this module
+    browser = ppv.available() and ppv.is_ppv_headers(headers)  # PPV servers only answer a browser's TLS handshake
     for attempt in range(attempts):
         try:
-            data = _request(url, headers, timeout, limit)
+            data = ppv.fetch(url, headers, timeout=timeout, limit=MAX_SEGMENT) if browser else _request(url, headers, timeout, limit)
             break
         except urllib.error.HTTPError as exc:
             # A rejected playlist token is handled separately by Relay.get.

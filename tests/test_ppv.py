@@ -8,6 +8,19 @@ from unittest import mock
 from sportscli import ppv
 
 
+class RelayFetchTests(unittest.TestCase):
+    def test_a_ppv_backup_is_fetched_with_a_browsers_handshake(self):
+        from sportscli import relay
+        embed = {'Referer': 'https://ppv.example/embed/x'}
+        with mock.patch.object(ppv, 'available', return_value=True), mock.patch.object(ppv, 'fetch', return_value=b'x' * 10) as fetch, \
+             mock.patch.object(relay, '_request', return_value=b'plain') as plain:
+            self.assertEqual(relay._download('https://cdn.example/1.ts', headers=embed), b'x' * 10)
+            self.assertEqual(relay._download('https://cdn.example/1.ts', headers=embed, limit=4, truncate=True), b'xxxx')
+            plain.assert_not_called()
+            self.assertEqual(relay._download('https://cdn.example/1.ts', headers={}), b'plain')
+            self.assertEqual(fetch.call_count, 2)
+
+
 class ConnectionPoolTests(unittest.TestCase):
     def test_a_connection_is_reused_from_another_thread_but_not_after_a_failure(self):
         import threading, types
