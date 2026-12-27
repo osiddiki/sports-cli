@@ -1,6 +1,6 @@
 # Sports CLI
 
-Find a game or replay in your terminal, choose a source, and play it in mpv, IINA, or Celluloid. Search suggestions appear as you type; the app loads only the relevant schedules and replay catalogs, then finds streams for the game you select. Its compact browsing flow takes inspiration from [ani-cli](https://github.com/pystardust/ani-cli).
+Find a game or replay in your terminal, choose a source, and play it in mpv, IINA, or Celluloid — or watch directly in your browser at [sports.apps.grok.bot](https://sports.apps.grok.bot). Search suggestions appear as you type; the app loads only the relevant schedules and replay catalogs, then finds streams for the game you select. Its compact browsing flow takes inspiration from [ani-cli](https://github.com/pystardust/ani-cli).
 
 Live schedules cover NBA, WNBA, NFL, NCAA football, men's and women's NCAA basketball, MLB, NHL, and soccer: MLS, Premier League, La Liga, Bundesliga, Serie A, Ligue 1, Liga MX, and UEFA Champions League. Search includes replays from supported archives.
 
@@ -108,13 +108,15 @@ When using mpv, close its window or press `q` in mpv to return to the picker. II
 
 ## Watch on your phone
 
-Turn on **Watch on your phone** in Settings (`,`), or run `sports --web` (or `./sports-cli --web`) without the app. Either serves a phone-friendly page from this computer: live games with their checked and ranked sources, and Live TV channels. Video plays in the phone's browser. The computer does the source finding, checks, backup sources and headers, so it must stay on and keep the app (or the command) running.
+You can use the hosted web page directly at [sports.apps.grok.bot](https://sports.apps.grok.bot) with no install, or run your own copy from this computer. The hosted page has no password, keeps no viewer accounts, and plays through its own server; backup merging and Play on TV through the computer need your own copy.
+
+Turn on **Watch on your phone** in Settings (`,`), or run `sports --web` (or `./sports-cli --web`) without the app. Either serves a page from this computer: live games with their checked and ranked sources, and Live TV channels. Video plays in the browser. The computer does the source finding, checks, backup sources and headers, so it must stay on and keep the app (or the command) running. The same page works on a phone, a computer, or a TV. A wide window uses two columns and larger type. Arrow keys move between controls. Escape, the remote Back key, or the on-screen back button returns to the previous list.
 
 1. Choose **Watch on your phone** in Settings, which shows the link and a message about it, or run `sports --web`, which prints one or more links, such as `http://your-mac.tailnet.ts.net:8765/abc123/`.
 2. Open a link on your phone. On the same Wi-Fi, any of them works. Away from home, install [Tailscale](https://tailscale.com) on both devices and use the `ts.net` or `100.x` link.
 3. On an iPhone, tap Share, then **Add to Home Screen**, to open it like an app.
 
-**Watch now.** Open a game and tap **Watch now**: the computer picks the best working source, moves past any that will not open, and keeps backups ready. Choose Home or Away first to stay with that broadcast. If your connection cannot keep up, it changes to a lighter picture before it stalls; through a password page's tunnel it starts at 720p or less. The full list stays below, and its rows keep their places while sources are checked: **Best first** sorts them when you ask.
+**Watch now.** Open a game and tap **Watch now**: the computer picks the best working source, moves past any that will not open, and keeps backups ready. Choose Home or Away first to stay with that broadcast. If your connection cannot keep up, it changes to a lighter picture before it stalls; through a password page's tunnel it starts at 720p or less. Sources that pass their check appear below as they are found, and stay in place: **Best first** sorts them when you ask, and **Show more** lists the ones that failed or were not needed. Checking stops once there are plenty of good ones.
 
 **Play on a TV in the house.** While something plays on the page, **Play on TV** lists the Apple TVs and other AirPlay screens on the home network. Pick one and the computer tells that screen to play the stream, fetching it straight from the computer over your Wi-Fi: your phone, the internet and screen mirroring are not involved, so you can lock the phone. The first time, the TV shows a four-digit code to type on the page. This needs the optional `pyatv` package (`pip install pyatv "srptools<1.0"`) on the computer, and with a page password the computer must accept connections on the port after the page's (8766 by default, `SPORTS_WEB_TV_PORT`); that port serves only the random per-stream TV links, never the page.
 

@@ -239,7 +239,7 @@ class PpvCheckTests(unittest.TestCase):
             return {'ok': True, 'proxiedUrl': 'http://127.0.0.1:38765/api/hls?u=x'}
         feeds = [nba.Feed('PPV', f'HD {n}', url=f'https://example.invalid/embed/{n}', kind='ppv') for n in range(4)]
         with patch.object(app, 'ensure_helper'), patch.object(nba, 'request', side_effect=embed), \
-             patch.object(nba, 'check_playlist'):
+             patch.object(nba, 'check_playlist'), patch.object(nba.ppv, 'available', return_value=False):
             workers = [threading.Thread(target=app.resolve_feed, args=(feed,)) for feed in feeds]
             for worker in workers: worker.start()
             for worker in workers: worker.join(5)

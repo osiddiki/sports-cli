@@ -72,6 +72,46 @@ https://stream.example/non-event.m3u8
         self.assertNotIn('doms9', [name for name, _ in nba.feed_tasks(scheduled, {})])
         self.assertNotIn('doms9', [name for name, _ in nba.feed_tasks(non_nba, {})])
 
+    def test_addon_manifest_must_be_a_public_address(self):
+        for url in (
+            'http://127.0.0.1/manifest.json',
+            'http://192.168.1.9/manifest.json',
+            'http://10.0.0.8/manifest.json',
+            'http://[::1]/manifest.json',
+            'http://metadata.google.internal/manifest.json',
+            'http://localhost/manifest.json',
+        ):
+            with self.assertRaises(ValueError):
+                nba.addon_base(url)
+        self.assertEqual(nba.addon_base('https://93.184.216.34/manifest.json'), 'https://93.184.216.34')
+
+    def test_addon_feeds_do_not_fetch_a_private_manifest(self):
+        with patch.object(providers, 'fetch_json') as fetch, \
+             patch.object(nba.urllib.request, 'urlopen') as opened:
+            with self.assertRaises(ValueError):
+                nba.addon_feeds('http://127.0.0.1/manifest.json', self.game)
+        fetch.assert_not_called()
+        opened.assert_not_called()
+
+    def test_addon_feeds_keep_a_public_stream_and_drop_a_private_one(self):
+        pages = {
+            'https://93.184.216.34/manifest.json': {
+                'catalogs': [{'id': 'basketball-live', 'name': 'NBA', 'type': 'sport'}],
+            },
+            'https://93.184.216.34/catalog/sport/basketball-live.json': {
+                'metas': [{'id': 'g1', 'name': self.game.title}],
+            },
+            'https://93.184.216.34/stream/sport/g1.json': {
+                'streams': [
+                    {'url': 'http://127.0.0.1/secret.m3u8', 'title': 'Local'},
+                    {'url': 'https://93.184.216.34/live.m3u8', 'title': 'HD'},
+                ],
+            },
+        }
+        with patch.object(providers, 'fetch_json', side_effect=lambda url, **kw: pages[url]):
+            feeds = nba.addon_feeds('https://93.184.216.34/manifest.json', self.game)
+        self.assertEqual([feed.url for feed in feeds], ['https://93.184.216.34/live.m3u8'])
+
     def test_ppv_omits_expired_events(self):
         event = {'name':'Lakers vs Clippers', 'starts_at':int(self.start.timestamp()),
                  'ends_at':int((self.start+dt.timedelta(hours=3)).timestamp()),

@@ -1,0 +1,12 @@
+.git
+native
+opentui
+verification
+.claude
+.github
+tests
+docs
+installers
+resolver
+__pycache__
+*.pyc

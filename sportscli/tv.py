@@ -72,10 +72,10 @@ class Source:
     provider: str
     label: str
     url: str
-    kind: str                      # 'direct' plays as is; 'candidate' is a player page resolved on selection
+    kind: str                      # 'direct' plays as is; 'candidate' is a player page; 'file'/'asset' is an episode
     headers: tuple = ()            # (name, value) pairs required by the stream
     referer: str = ''
-    subs: str = ''                 # subtitle file kept beside an episode on disk
+    subs: str = ''                 # subtitle path or hosted asset URL kept beside an episode
 
 
 @dataclass
@@ -83,7 +83,7 @@ class Channel:
     name: str
     sources: list = field(default_factory=list)
     featured: bool = False
-    group: str = 'live'          # 'shows' for episodes kept on disk, 'live' for a channel
+    group: str = 'live'            # 'shows' for episodes, 'live' for live channels
 
 
 @functools.lru_cache(maxsize=32768)
@@ -145,6 +145,15 @@ def show_channels():
                                  [Source('shows', label, str(episode.path), 'file', subs=str(episode.subtitle or ''))],
                                  featured=True, group='shows'))
     return found
+
+
+def hosted_channels():
+    """Episodes uploaded with the hosted page. Their addresses exist only on that site."""
+    return [Channel(episode.label,
+                    [Source('shows', 'episode, English subtitles' if episode.subtitles else 'episode',
+                            episode.url, 'asset', subs=episode.subtitles)],
+                    featured=True, group='shows')
+            for episode in shows.hosted_episodes()]
 
 
 CACHE_TTL = 1800      # the directory on disk is served at once and refreshed after this

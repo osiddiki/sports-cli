@@ -21,6 +21,7 @@ ranges, so ``resolve`` and ``of`` keep every path inside the one folder.
 """
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
@@ -57,6 +58,21 @@ class Episode:
     @property
     def label(self) -> str:
         """How the TV list names the episode."""
+        tag = f'S{self.season:02d}E{self.number:02d}'
+        return f'{self.show} · {tag}' + (f' · {self.title}' if self.title else '')
+
+
+@dataclass(frozen=True)
+class HostedEpisode:
+    show: str
+    season: int
+    number: int
+    title: str
+    url: str
+    subtitles: str = ''
+
+    @property
+    def label(self) -> str:
         tag = f'S{self.season:02d}E{self.number:02d}'
         return f'{self.show} · {tag}' + (f' · {self.title}' if self.title else '')
 
@@ -106,11 +122,12 @@ def _subtitles(folder: pathlib.Path) -> dict:
 
 
 TITLES = 'titles.json'
+# Episodes uploaded with the hosted page; only that page can serve them.
+HOSTED_MANIFEST = pathlib.Path(__file__).resolve().parent / 'data' / 'hosted_shows.json'
 
 
 def titles() -> dict:
     """Display names from ``titles.json``: ``show``/``shows`` names and ``episodes`` by tag."""
-    import json
     try: data = json.loads((root() / TITLES).read_text(encoding='utf-8'))
     except (OSError, ValueError): return {}
     return data if isinstance(data, dict) else {}
@@ -183,6 +200,42 @@ def catalog() -> list:
 def episodes() -> list:
     """Every episode in catalog order."""
     return [episode for show in catalog() for episode in show.sorted]
+
+
+def hosted_episodes() -> list:
+    """Episodes served from hosted app assets declared in hosted_shows.json."""
+    try:
+        raw = json.loads(HOSTED_MANIFEST.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        show = str(item.get('show') or '').strip()
+        url = str(item.get('url') or '').strip()
+        if not show or not url.startswith('/__cursor/assets/'):
+            continue
+        try:
+            season = int(item['season'])
+            number = int(item['number'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        subtitles = str(item.get('subtitles') or '').strip()
+        if subtitles and not subtitles.startswith('/__cursor/assets/'):
+            subtitles = ''
+        out.append(HostedEpisode(
+            show=show,
+            season=season,
+            number=number,
+            title=str(item.get('title') or '').strip(),
+            url=url,
+            subtitles=subtitles,
+        ))
+    out.sort(key=lambda ep: (ep.show.casefold(), ep.season, ep.number))
+    return out
 
 
 def relative(path) -> str:

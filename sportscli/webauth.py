@@ -77,6 +77,13 @@ def _write_private(path, text):
         raise
 
 
+def install_password_hash(directory, stored):
+    """Store a scrypt hash that `set_password` would have written. The hash is the whole record."""
+    if not isinstance(stored, str) or stored.count('$') != 5 or not stored.startswith('scrypt$'):
+        raise ValueError('The password hash is not a scrypt record.')
+    _write_private(pathlib.Path(directory) / PASSWORD_FILE, json.dumps({'hash': stored}))
+
+
 def set_password(directory, password):
     """Store the hash of a new password. Running servers notice the new generation and sign every session out."""
     if not isinstance(password, str) or not MIN_LENGTH <= len(password) <= MAX_LENGTH:

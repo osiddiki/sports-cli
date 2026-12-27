@@ -1,6 +1,7 @@
 import gzip
 import http.client
 import http.server
+import concurrent.futures
 import json
 import re
 import shutil
@@ -413,6 +414,32 @@ class TvAddressTests(unittest.TestCase):
 
 
 class PhonePlayerScriptTests(unittest.TestCase):
+    def test_the_smart_tv_script_is_built_from_this_page(self):
+        import hashlib, pathlib
+        built = pathlib.Path(web.__file__).with_name('tv-compat.js').read_text(encoding='utf-8')
+        current = hashlib.sha256(web.page_script().encode()).hexdigest()
+        self.assertIn('// page script ' + current, built, 'run scripts/build-tv-compat.sh')
+
+    def test_served_dashboard_parses_without_new_tv_incompatible_syntax(self):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node not available')
+        script = re.search(r'<script>(.*)</script>', web.PAGE, re.S).group(1)
+        # Stock Node ships Acorn. Keep a year ceiling on syntax in the *served*
+        # script; executing it in current Node alone cannot catch these errors.
+        check = """
+const fs = require('fs');
+let acorn;
+try { acorn = require('internal/deps/acorn/acorn/dist/acorn'); }
+catch (e) { process.exit(77); }
+acorn.parse(fs.readFileSync(0, 'utf8'), {ecmaVersion: 2017});
+"""
+        result = subprocess.run([node, '--expose-internals', '-e', check],
+                                input=script, text=True, capture_output=True, timeout=10)
+        if result.returncode == 77:
+            self.skipTest('bundled Acorn not available')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_retry_runs_when_paused_by_failure_but_stops_on_user_pause(self):
         node = shutil.which('node')
         if not node:
@@ -438,7 +465,8 @@ function makeElement(id) {
     ended: false,
     error: null,
     currentTime: 10,
-    classList: { toggle() {} },
+    classList: { add() {}, remove() {} },
+    setAttribute() {},
     querySelector() { return null; },
     addEventListener(name, fn) { (listeners[name] ||= []).push(fn); },
     emit(name, ev = {}) { for (const fn of (listeners[name] || [])) fn(ev); },
@@ -525,7 +553,6 @@ const sandbox = {
   },
   window: {},
   navigator: { userAgent: 'Mozilla/5.0 Chrome/131.0' },
-  localStorage: { getItem() { return 'nba'; }, setItem() {} },
   location: { hash: '' },
   MediaError: { MEDIA_ERR_NETWORK: 2 },
   fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve([]) }),
@@ -536,10 +563,13 @@ const sandbox = {
   console,
 };
 sandbox.window = sandbox;
+Object.defineProperty(sandbox, 'localStorage', { get() { throw new Error('Storage disabled'); } });
 vm.createContext(sandbox);
 vm.runInContext(pageScript, sandbox);
 
 (async () => {
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(elements.games.innerHTML, /No live or upcoming games/, 'schedule must boot with storage blocked');
   // 1. Fatal HLS error when media element is paused from stream failure (not user pause) must retry.
   sandbox.fetch = () => Promise.resolve({ ok: true, json: () => Promise.resolve({url: '/secret/p/a.m3u8', note: ''}) });
   const btn = { querySelector: () => ({ textContent: 'Stream 1' }), classList: { add() {}, remove() {} } };
@@ -598,7 +628,7 @@ vm.runInContext(pageScript, sandbox);
     failed: false, hidden: false, ok: false, checking: true}, extra);
   const done = (i, extra = {}) => src(i, Object.assign({checking: false, ok: true, status: 'OK'}, extra));
   const bad = i => done(i, {ok: false, failed: true, hidden: true, status: 'Failed'});
-  let listing = {revision: 'r1', sources: [src(0), src(1), src(2)]};
+  let listing = {revision: 'r1', version: 1, sources: [src(0), src(1), src(2)]};
   const asked = [];
   const flush = async () => { for (let n = 0; n < 8; n++) await new Promise(resolve => setImmediate(resolve)); };
   const shownOrder = () => [...elements.view.innerHTML.matchAll(/data-act="play"[^>]*data-i="(\d+)"/g)].map(m => +m[1]);
@@ -612,15 +642,23 @@ vm.runInContext(pageScript, sandbox);
   sandbox.location.hash = '#/game/nba/1';
   sandbox.go();
   await flush();
-  assert.deepStrictEqual(shownOrder(), [0, 1, 2]);
-  listing = {revision: 'r1', sources: [done(2), done(0), bad(1)]};
+  assert.deepStrictEqual(shownOrder(), [], 'nothing to choose from until a source passes');
+  assert.ok(/data-act="watch">/.test(elements.view.innerHTML), 'Watch now works while sources are checked');
+  listing = {revision: 'r1', version: 2, sources: [done(0)], best: [0, 1, 2]};
   runNextTimer(); await flush();
-  assert.deepStrictEqual(shownOrder(), [0, 1, 2], 'finished checks must not move rows, or drop one on screen');
+  assert.ok(asked[asked.length - 1].includes('&since=1&revision=r1'), 'follow-ups ask only for what changed');
+  assert.deepStrictEqual(shownOrder(), [0]);
+  listing = {revision: 'r1', version: 3, sources: [done(2), bad(1)], best: [2, 0, 1]};
+  runNextTimer(); await flush();
+  assert.deepStrictEqual(shownOrder(), [0, 2], 'a source that passes joins below; the ones on screen stay put');
+  assert.ok(elements.view.innerHTML.includes('Show 1 more'), 'sources that failed are out of the way');
   assert.ok(elements.view.innerHTML.includes('data-act="sort"'), 'sorting is offered, not imposed');
   asked.length = 0;
-  await sandbox.play('league=nba&game=1', 1, btn, true, 'r1'); await flush();
+  listing = {revision: 'r1', version: 3, sources: [], best: [2, 0, 1]};
+  await sandbox.play('league=nba&game=1', 1, btn, true, 'r1', 'k1'); await flush();
+  assert.ok(asked[0].includes('&revision=r1&key=k1'));
   assert.ok(!asked.some(path => path.includes('refresh=1')), 'a source that fails must not reload the whole list');
-  assert.deepStrictEqual(shownOrder(), [0, 1, 2]);
+  assert.deepStrictEqual(shownOrder(), [0, 2, 1], 'the source just tapped stays in sight, below');
 
   // Watch now: the server picks; a connection that cannot keep up asks for a lighter source, once per step.
   asked.length = 0;
@@ -703,6 +741,96 @@ vm.runInContext(pageScript, sandbox);
         result = subprocess.run([node, '-e', harness], input=script_src, text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, msg=f'stdout={result.stdout}\nstderr={result.stderr}')
         self.assertEqual(result.stdout.strip(), 'OK')
+
+
+class HedgedFetchTests(unittest.TestCase):
+    def make(self, *answers):
+        w = web.Web({}, 'tok'); self.addCleanup(w.close)
+        w.HEDGE_PLAYLIST = w.HEDGE_SEGMENT = .05
+        left, calls, hang = list(answers), [], threading.Event()
+        self.addCleanup(hang.set)
+        def fetch():
+            answer = left.pop(0); calls.append(answer)
+            if answer == 'hang': hang.wait(5); raise TimeoutError('hung')
+            if isinstance(answer, Exception): raise answer
+            return answer
+        return w, fetch, calls
+
+    def test_a_hung_request_is_asked_again(self):
+        w, fetch, calls = self.make('hang', b'video')
+        self.assertEqual(w.hedged(fetch, 'https://cdn.example/1.ts'), b'video')
+        self.assertEqual(calls, ['hang', b'video'])
+
+    def test_a_quick_answer_or_error_is_not_repeated(self):
+        w, fetch, calls = self.make(b'video')
+        self.assertEqual(w.hedged(fetch, 'https://cdn.example/1.ts'), b'video')
+        w, fetch, calls = self.make(ValueError('gone'), b'never')
+        with self.assertRaises(ValueError): w.hedged(fetch, 'https://cdn.example/1.ts')
+        self.assertEqual(len(calls), 1)
+
+
+class SourceDiscoveryTests(unittest.TestCase):
+    def make_web(self):
+        w = web.Web({}, 'tok'); self.addCleanup(w.close)
+        w.games['nba', '1'] = object()
+        return w
+
+    @staticmethod
+    def feeds(source, count, kind='direct', side='unknown'):
+        return [app.Feed(source, f'{source} {i}', side=side, url=f'https://{source.lower()}.example/{i}', kind=kind) for i in range(count)]
+
+    def test_a_slow_provider_does_not_hold_up_the_others(self):
+        w, slow = self.make_web(), threading.Event()
+        def late(): slow.wait(5); return self.feeds('Slow', 1)
+        with patch.object(app, 'feed_tasks', return_value=[('Fast', lambda: self.feeds('Fast', 2)), ('Slow', late)]), \
+             patch.object(w.player, 'auto_probe', return_value={'height': 720, 'speed': 3}):
+            query = {'league': 'nba', 'game': '1'}
+            first = w.sources_payload(query)
+            self.assertTrue(first['loading'])
+            self.assertEqual({row['name'] for row in first['sources']}, {'Fast / Fast 0', 'Fast / Fast 1'})
+            slow.set()
+            names, version = set(), first['version']
+            for _ in range(20):
+                news = w.sources_payload({**query, 'since': str(version), 'revision': first['revision']})
+                version = news['version']; names |= {row['name'] for row in news['sources']}
+                if not news['loading'] and not any(c[0] == 'checking' for c in w.listing(query).checks.values()): break
+            self.assertIn('Slow / Slow 0', names)
+            self.assertEqual(news['revision'], first['revision'], 'sources that arrive later do not renumber the list')
+            quiet = w.sources_payload({**query, 'since': str(version), 'revision': first['revision']})
+        self.assertEqual(quiet['sources'], [], 'only rows that changed are sent')
+
+    def test_checks_stop_once_there_is_plenty_to_choose_from(self):
+        w, probed = self.make_web(), []
+        w.checks.shutdown(); w.checks = concurrent.futures.ThreadPoolExecutor(1)
+        with patch.object(app, 'feed_tasks', return_value=[('A', lambda: self.feeds('A', 30))]), \
+             patch.object(w.player, 'auto_probe', side_effect=lambda feed: probed.append(feed) or {'height': 720, 'speed': 3}):
+            query = {'league': 'nba', 'game': '1'}
+            found = w.listing(query)
+            self.wait_for(lambda: not any(c[0] == 'checking' for c in found.checks.values()))
+            self.assertEqual(len(probed), web.ENOUGH_GOOD)
+            w.sources_payload({**query, 'all': '1'})
+            self.wait_for(lambda: len(probed) == 30)
+
+    def test_providers_that_work_are_checked_first(self):
+        w = self.make_web()
+        w.provider_record = {'Bad': (0, 9), 'Good': (5, 0)}
+        found = web.Listing(self.feeds('Bad', 2) + self.feeds('Good', 2))
+        order = []
+        with patch.object(w.checks, 'submit', side_effect=lambda fn, name, found, index: order.append(index)):
+            w.start_checks('g', found, range(4))
+        self.assertEqual(order, [2, 3, 0, 1])
+
+    def test_a_source_chosen_from_an_older_list_is_found_by_its_key(self):
+        feeds = self.feeds('A', 3)
+        old, new = web.Listing(feeds), web.Listing(feeds[::-1])
+        self.assertEqual(new.index_of({'i': '0', 'revision': old.revision, 'key': old.key(0)}), 2)
+        with self.assertRaises(ValueError): new.index_of({'i': '0', 'revision': old.revision})
+
+    def wait_for(self, done):
+        import time
+        end = time.monotonic() + 5
+        while not done():
+            self.assertLess(time.monotonic(), end, 'timed out'); time.sleep(.01)
 
 
 class WebFeatureParityTests(unittest.TestCase):

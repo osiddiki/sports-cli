@@ -24,7 +24,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from . import telemetry, providers, relay, grading, checks, replays, smart_search, players, ad_mute, ai_ad_mute, breaks, tv, timeline
+from . import telemetry, ppv, providers, relay, grading, checks, replays, smart_search, players, ad_mute, ai_ad_mute, breaks, tv, timeline
 from zoneinfo import ZoneInfo
 from dataclasses import dataclass, field, replace
 
@@ -718,7 +718,7 @@ def streamfree_wraps_segments(url, manifest, headers):
 
 def addon_base(manifest):
     manifest = manifest.strip().replace('stremio://', 'https://', 1)
-    if not safe_url(manifest):
+    if not providers.public_url(manifest, require_dns=True):
         raise ValueError('Enter a valid HTTP(S) manifest URL')
     parts = urllib.parse.urlsplit(manifest)
     if not parts.path.endswith('/manifest.json') or parts.query or parts.fragment:
@@ -728,7 +728,7 @@ def addon_base(manifest):
 
 def addon_feeds(manifest, game):
     base = addon_base(manifest)
-    meta = request(manifest.replace('stremio://', 'https://', 1))
+    meta = providers.fetch_json(manifest.replace('stremio://', 'https://', 1))
     catalogs = meta.get('catalogs', [])
     # Only query the selected sport and generic sports catalogs.
     pattern = re.escape(game.category) + r'|sports.*today|sports.*live|live.*sport'
@@ -739,7 +739,7 @@ def addon_feeds(manifest, game):
     wanted = [(str(cat.get('type', '')), str(cat.get('id', ''))) for cat in candidates[:4]]
     wanted = [(typ, ident) for typ, ident in wanted if re.fullmatch(r'[\w.-]+', typ) and re.fullmatch(r'[\w.-]+', ident)]
     def catalog(pair):
-        try: return request(f'{base}/catalog/{pair[0]}/{pair[1]}.json')
+        try: return providers.fetch_json(f'{base}/catalog/{pair[0]}/{pair[1]}.json')
         except (OSError, ValueError): return {}
     with concurrent.futures.ThreadPoolExecutor(max(1, len(wanted))) as pool: answers = list(pool.map(catalog, wanted))
     for (typ, ident), data in zip(wanted, answers):
@@ -754,7 +754,7 @@ def addon_feeds(manifest, game):
     if not ident:
         return []
     url = f'{base}/stream/{typ}/{urllib.parse.quote(ident, safe=":")}.json'
-    data = request(url, timeout=20)
+    data = providers.fetch_json(url, timeout=20)
     out = []
     for s in data.get('streams', []):
         label = ' '.join(str(s.get(k, '')).replace('\n', ' ') for k in ('name', 'title', 'description')).strip()
@@ -765,7 +765,7 @@ def addon_feeds(manifest, game):
         headers = (hints.get('proxyHeaders') or {}).get('request') or {}
         if not isinstance(headers, dict):
             headers = {}
-        if safe_url(url):
+        if providers.public_url(url, any_port=True, require_dns=True):
             out.append(Feed('Add-on', label or 'Stream', feed_side(label), url, 'direct', headers, 'media link from add-on; availability not yet checked'))
     return out
 
@@ -806,16 +806,29 @@ def feed_tasks(game, config):
     return tasks
 
 
-def fetch_feeds(game, config):
+def fetch_feeds(game, config, *, timeout=None, arrived=None):
+    """Every provider's sources for a game. `arrived(feeds)` gets each provider's list as it comes in."""
     out, errors = [], []
     tasks = feed_tasks(game, config)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-        futures = [(name, pool.submit(fn)) for name, fn in tasks]
-        for name, future in futures:
-            try:
-                out.extend(future.result())
-            except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as e:
-                errors.append(f'{name}: {type(e).__name__}')
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks))
+    try:
+        futures = {pool.submit(fn): name for name, fn in tasks}
+        pending = set(futures)
+        try:
+            for future in concurrent.futures.as_completed(futures, timeout=timeout):
+                pending.discard(future)
+                name = futures[future]
+                try:
+                    feeds = future.result()
+                    out.extend(feeds)
+                    if arrived and feeds: arrived(feeds)
+                except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as e:
+                    errors.append(f'{name}: {type(e).__name__}')
+        except concurrent.futures.TimeoutError:
+            for future in pending:
+                errors.append(f'{futures[future]}: TimeoutError')
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return same_stream_once(out), errors
 
 
@@ -1028,6 +1041,10 @@ def quick_probe_feed(feed):
         elif feed.kind == 'pitsport':
             temporary_relay = relay.Relay()
             url, headers = relaying_pitsport(feed, temporary_relay, timeout=4)
+        elif feed.kind == 'ppv':
+            if not ppv.available():
+                return None
+            url, headers = ppv.resolve_embed(feed.url, timeout=5)
         elif feed.kind == 'direct':
             url, headers = feed.url, feed.headers
         elif feed.kind == 'candidate':
@@ -1042,6 +1059,10 @@ def quick_probe_feed(feed):
                 source = Feed(feed.source, feed.label, feed.side, found['url'], 'sf',
                               metadata={key:found[key] for key in ('key','quality','variant','category')})
                 url, headers = resolve_streamfree(source, timeout=4)
+            elif found['kind'] == 'ppv':
+                if not ppv.available():
+                    return None
+                url, headers = ppv.resolve_embed(found['url'], timeout=5)
             elif found['kind'] == 'direct':
                 ref = found['referer']; parts = urllib.parse.urlsplit(ref)
                 url = found['url']
@@ -1300,6 +1321,8 @@ class App:
         return record
 
     def ppv_ready(self):
+        if ppv.available():
+            return True
         directory = self.config.get('resolver_dir') or os.environ.get('NBA_RESOLVER_DIR', '') or str(pathlib.Path(__file__).resolve().parent.parent / 'resolver')
         entry = pathlib.Path(directory).expanduser() / 'src/server.js'
         return entry.is_file() and (entry.parent.parent / 'node_modules').is_dir() and bool(working_node())
@@ -2621,6 +2644,12 @@ class App:
             check_playlist(url)
             return url, {}
         if feed.kind == 'ppv':
+            if ppv.available():
+                url, headers = ppv.resolve_embed(feed.url, timeout=15)
+                sample = ppv.fetch(url, headers, timeout=15, limit=256 * 1024)
+                if sample.lstrip()[:7] != b'#EXTM3U':
+                    raise RuntimeError('PPV playlist is unavailable')
+                return url, headers
             self.ensure_helper()
             with self.ppv_lock:
                 data = request(RESOLVER + '/api/embed', data={'iframe':feed.url}, timeout=35)

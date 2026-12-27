@@ -7,10 +7,11 @@ import re
 import shutil
 import subprocess
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import merge
+from . import merge, ppv
 
 
 def _permitted(url, local_port):
@@ -50,19 +51,26 @@ def inspect_stream(url, headers=None, *, quick=False):
     request_headers = {'User-Agent': 'Mozilla/5.0', 'Accept': '*/*'}
     request_headers.update(headers or {})
 
-    def open_url(target, timeout):
+    def open_bytes(target, timeout, limit):
         if not _permitted(target, local_port):
             raise ValueError('Private media URL rejected')
-        return opener.open(urllib.request.Request(target, headers=request_headers), timeout=timeout)
+        use_cffi = local_port is None and ppv.available() and ppv.is_ppv_headers(request_headers)
+        if use_cffi:
+            return ppv.fetch(target, headers=request_headers, timeout=timeout, limit=limit), target, None
+        try:
+            with opener.open(urllib.request.Request(target, headers=request_headers), timeout=timeout) as res:
+                return res.read(limit), res.geturl(), res.headers.get('Content-Length')
+        except urllib.error.HTTPError as exc:
+            if local_port is None and exc.code in (403, 429, 503) and ppv.available():
+                return ppv.fetch(target, headers=request_headers, timeout=timeout, limit=limit), target, None
+            raise
 
     started = time.monotonic()
-    current, resolution, probe_data, bandwidth, speed = url, None, None, None, None
+    current, resolution, probe_data, bandwidth, speed, latency_ms = url, None, None, None, None, None
     ffprobe = shutil.which('ffprobe')
     timeout = 4 if quick else 10
     for _ in range(3):
-        with open_url(current, timeout) as res:
-            data = res.read(1_000_001)
-            current = res.geturl()
+        data, current, _ = open_bytes(current, timeout, 1_000_001)
         if len(data) > 1_000_000:
             raise ValueError('Playlist too large')
         manifest = data.decode('utf8', 'replace')
@@ -90,29 +98,72 @@ def inspect_stream(url, headers=None, *, quick=False):
         duration = next((float(m.group(1)) for line in reversed(lines[:index]) if line.startswith('#EXTINF:')
                          for m in [re.match(r'#EXTINF:\s*([\d.]+)', line)] if m), None)
         segment = urllib.parse.urljoin(current, name)
-        with open_url(segment, timeout if quick else 12) as res:
-            sample = res.read(512)
-            # Players keep their connection open between segments, so time the transfer, not the connection setup.
-            first_byte = time.monotonic()
-            latency_ms = round((first_byte - started) * 1000)
+        use_cffi_seg = local_port is None and ppv.available() and ppv.is_ppv_headers(request_headers)
+        seg_limit = (512 if quick else 2048) * 1024
+        if use_cffi_seg:
+            seg_start = time.monotonic()
+            probe_data = ppv.fetch(segment, headers=request_headers, timeout=timeout if quick else 12, limit=max(seg_limit, 12 * 1024 * 1024))
+            elapsed = time.monotonic() - seg_start
+            latency_ms = round((seg_start - started) * 1000)
+            sample = probe_data[:512]
             if not sample or sample.lstrip().lower().startswith((b'<html', b'<!doctype html')):
                 raise ValueError('Media segment unavailable')
-            if sample.startswith(b'\x89PNG\r\n\x1a\n') and b'tsDa' not in sample:
-                raise ValueError('Unsupported image-wrapped media segment')
-            # Probe only a bounded portion of the chosen segment. ffprobe cannot
-            # follow URLs embedded in an untrusted playlist from this input.
-            # A quick check reads less; the first keyframe's header is enough for the height,
-            # and half a megabyte is enough to tell a fast server from one that will stall.
-            max_read = (512 if quick else 2048) * 1024
-            probe_data = sample + res.read(max_read - len(sample))
-            elapsed = time.monotonic() - first_byte
-            length = res.headers.get('Content-Length')
-            size = int(length) if length and length.isdigit() and int(length) > 0 else (bandwidth or 0) * (duration or 0) / 8
-            if not size and len(probe_data) < max_read:
-                size = len(probe_data)
+            if sample.startswith(b'\x89PNG\r\n\x1a\n'):
+                try:
+                    probe_data = ppv.unwrap_segment(probe_data)
+                except ValueError as exc:
+                    raise ValueError('Unsupported image-wrapped media segment') from exc
+            size = len(probe_data) if len(probe_data) > 0 else (bandwidth or 0) * (duration or 0) / 8
             if duration and size and elapsed > 0 and len(probe_data) >= min(size, 64 * 1024):
-                # How many seconds of video arrive per second of download; below 1 the player falls behind.
-                speed = round((len(probe_data) - len(sample)) / elapsed * duration / size, 1)
+                speed = round(len(probe_data) / elapsed * duration / size, 1)
+            probe_data = probe_data[:seg_limit]
+        else:
+            if not _permitted(segment, local_port):
+                raise ValueError('Private media URL rejected')
+            try:
+                res_ctx = opener.open(urllib.request.Request(segment, headers=request_headers), timeout=timeout if quick else 12)
+            except urllib.error.HTTPError as exc:
+                if local_port is None and exc.code in (403, 429, 503) and ppv.available():
+                    seg_start = time.monotonic()
+                    probe_data = ppv.fetch(segment, headers=request_headers, timeout=timeout if quick else 12, limit=max(seg_limit, 12 * 1024 * 1024))
+                    elapsed = time.monotonic() - seg_start
+                    latency_ms = round((seg_start - started) * 1000)
+                    sample = probe_data[:512]
+                    if not sample or sample.lstrip().lower().startswith((b'<html', b'<!doctype html')):
+                        raise ValueError('Media segment unavailable')
+                    if sample.startswith(b'\x89PNG\r\n\x1a\n') and b'tsDa' not in sample:
+                        try:
+                            probe_data = ppv.unwrap_segment(probe_data)
+                        except ValueError as exc2:
+                            raise ValueError('Unsupported image-wrapped media segment') from exc2
+                    size = len(probe_data) if len(probe_data) > 0 else (bandwidth or 0) * (duration or 0) / 8
+                    if duration and size and elapsed > 0 and len(probe_data) >= min(size, 64 * 1024):
+                        speed = round(len(probe_data) / elapsed * duration / size, 1)
+                    probe_data = probe_data[:seg_limit]
+                    break
+                raise
+            with res_ctx as res:
+                sample = res.read(512)
+                # Players keep their connection open between segments, so time the transfer, not the connection setup.
+                first_byte = time.monotonic()
+                latency_ms = round((first_byte - started) * 1000)
+                if not sample or sample.lstrip().lower().startswith((b'<html', b'<!doctype html')):
+                    raise ValueError('Media segment unavailable')
+                if sample.startswith(b'\x89PNG\r\n\x1a\n') and b'tsDa' not in sample:
+                    raise ValueError('Unsupported image-wrapped media segment')
+                # Probe only a bounded portion of the chosen segment. ffprobe cannot
+                # follow URLs embedded in an untrusted playlist from this input.
+                # A quick check reads less; the first keyframe's header is enough for the height,
+                # and half a megabyte is enough to tell a fast server from one that will stall.
+                probe_data = sample + res.read(seg_limit - len(sample))
+                elapsed = time.monotonic() - first_byte
+                length = res.headers.get('Content-Length')
+                size = int(length) if length and length.isdigit() and int(length) > 0 else (bandwidth or 0) * (duration or 0) / 8
+                if not size and len(probe_data) < seg_limit:
+                    size = len(probe_data)
+                if duration and size and elapsed > 0 and len(probe_data) >= min(size, 64 * 1024):
+                    # How many seconds of video arrive per second of download; below 1 the player falls behind.
+                    speed = round((len(probe_data) - len(sample)) / elapsed * duration / size, 1)
         break
     else:
         raise ValueError('Too many nested playlists')
