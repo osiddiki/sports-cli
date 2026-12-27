@@ -117,6 +117,45 @@ Limits: a source with no audio, or a stretch of silence or music bed shared by e
 match. The switch then falls back to the live-edge distance as before. Sources showing different
 broadcasts (home and away) never match, which is correct.
 
+## Switches that looped or jumped about (2026-12-27)
+
+Viewers still saw a lag switch replay seconds, jump around or trade between sources. A week of the server's
+telemetry (55 switches) and live NFL games showed these causes, each now covered by `tests/test_switch_jumps.py`:
+
+| Cause | Now |
+|---|---|
+| Playing again after 45 s idle judged sources by the playlists read before the pause and played a backup's 12 to 17 minute old segments | `Merged._resume` reads every playlist again first; a backup last read over `STALE` (45 s) ago is not healthy |
+| Sound matching never started when every backup joined after playback began, so the offset was unknown | `start()` checks on every playlist request |
+| A switch to an unmatched backup fell back to live-edge distance and jumped by however far the providers run apart | The relay matches the sound just played against what the backup lists (`_match_tail`, up to `MATCH_WAIT` 4 s) |
+| A 3 to 4 s hiccup triggered a switch even when the landing was unknown | `leave()` gives a late source `PATIENCE` (2) target durations first, unless a backup lands on a known moment |
+| Stalling sources traded places every 9 to 40 s | After two switches within `CALM` (60 s) each further one needs a longer stall |
+| Time spent downloading counted as the source stalling; bursty publishers looked stalled | `lag()` counts only time a source was being asked; `window()` learns its rhythm |
+| Two clocks close by chance were taken for one clock | A sound offset that disagrees by over 1 s wins |
+| Waiting for a backup far behind froze playback for the whole distance | It waits only if the backup can catch up within `HOLD` (12 s) or its playlist is old, else repeats as little as possible |
+| A provider hung on one request for 5 to 20 s and was taken for dead | `ask_again` sends the request a second time after 1.2 s (playlist) or 2.5 s or more (segment); a segment that hung is tried once more before an unplaced switch |
+| A source that served the same segments again was played again | `_shown` drops them and moves to a backup; with none, playback goes on after three |
+
+A source that is down, or whose segment fails, is still left at once. With no sound to match, or a source that
+trails by more than `HOLD` as the only one left, a switch can still jump; the record says so.
+
+Live NFL games on 2026-12-27, primary cut off after 60 s (`live_sync.py`, jump by the recordings unless noted):
+
+| Game and pair | Apart | Old relay | New relay |
+|---|---|---|---|
+| Falcons, StreamFree and SportsBite | 12 to 23 s | 2 switches, -0.6 s at the cut | 1 switch, -1.4 s |
+| Ravens, StreamFree and SportsBite | 16 s | 1 switch, -0.4 s, 10.7 s wait | 1 switch, -0.3 s, 7.9 s wait |
+| Steelers, StreamFree and SportsBite | 51 s | -8.5, +8.5 and -19.8 s | never matched; 2 switches seen, jumps unknown; the backup published nothing for 56 s |
+| Dolphins, StreamFree and SportsBite | unknown | not placed | -20.3 s by the relay's own record: the only backup trailed too far |
+
+One run each, so provider luck is part of every row. The last two rows are what this does not solve.
+
+`sports --report` starts with a line on source switches: how many and why, how many jumped over 1 s and 2 s,
+how many went backwards, how many jumps are unknown, and how many went back to a source just left. Each
+`relay_switch` event holds `reason`, `lag` (seconds late), `placed` (`names`, `clock`, `sound`, `sound, trailing`,
+`dates`, `earlier switch` or `live edge`), `jump` (positive skipped, negative repeated), `waited` and `flap`. A jump
+unknown at the switch follows as `relay_switch_jump` once the two sources are matched. `relay_repeat` is a
+segment served twice and `relay_lag` a late spell that ended without a switch.
+
 A live NBA game (probed read-only on 2026-11-04, 6 working sources, 15 pairs) shows which case is
 common. Only two pairs could be spliced exactly: two NTV servers on the same clock with different
 segment names, and StreamFree with NBA Monster, which share every segment name 4 s apart. The other

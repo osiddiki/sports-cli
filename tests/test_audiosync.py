@@ -135,7 +135,7 @@ class AudioAlignedFailoverTest(unittest.TestCase):
 
     def test_offsets_chain_through_the_chosen_source(self):
         session = relay.Merged.__new__(relay.Merged)
-        session.sync = {1: 100, 2: 250}
+        session.sync, session.pairs = {1: 100, 2: 250}, {}
         self.assertEqual(session.sync_shift(1, 2), (100 - 250) % merge.PTS_MOD)
         self.assertEqual(session.sync_shift(0, 1), (-100) % merge.PTS_MOD)
         self.assertIsNone(session.sync_shift(1, 3))

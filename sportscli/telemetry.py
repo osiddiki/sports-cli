@@ -150,6 +150,30 @@ def read(hours=24):
     return rows
 
 
+def switch_summary(rows):
+    """One line on how changes of source went: how many, how far the picture jumped, how many went back."""
+    switches = [dict(row) for row in rows if row['kind'] == 'relay_switch' and 'placed' in row]
+    old = sum(row['kind'] == 'relay_switch' and 'placed' not in row for row in rows)
+    # A jump that could not be told at the switch arrives later, once the two sources are matched.
+    for row in rows:
+        if row['kind'] != 'relay_switch_jump': continue
+        for switch in reversed(switches):
+            if all(switch.get(k) == row.get(k) for k in ('run', 'sid', 'frm', 'to')) and switch['t'] <= row['t']:
+                switch['jump'] = row.get('jump'); break
+    if not switches: return f'Source switches: {old}, recorded before jumps were measured' if old else ''
+    jumps = [switch['jump'] for switch in switches if switch.get('jump') is not None]
+    reasons = {}
+    for switch in switches: reasons[switch.get('reason')] = reasons.get(switch.get('reason'), 0) + 1
+    repeats = sum(row['kind'] == 'relay_repeat' for row in rows)
+    parts = [f'{len(switches)} ({", ".join(f"{reason} {n}" for reason, n in sorted(reasons.items(), key=lambda kv: -kv[1]))})',
+             f'jumped over 1 s: {sum(abs(j) > 1 for j in jumps)}', f'over 2 s: {sum(abs(j) > 2 for j in jumps)}',
+             f'backwards: {sum(j < -.5 for j in jumps)}', f'jump unknown: {len(switches) - len(jumps)}',
+             f'back to a source just left: {sum(bool(switch.get("flap")) for switch in switches)}',
+             f'repeated segments: {repeats}']
+    if old: parts.append(f'{old} older without details')
+    return 'Source switches: ' + '; '.join(parts)
+
+
 def report(hours=24):
     """A plain summary of recent playback: what played, how it switched, and what went wrong."""
     rows = read(hours)
@@ -158,10 +182,14 @@ def report(hours=24):
     kinds = {}
     for row in rows: kinds[row['kind']] = kinds.get(row['kind'], 0) + 1
     lines.append('  ' + ', '.join(f'{k} {n}' for k, n in sorted(kinds.items(), key=lambda kv: -kv[1])))
+    summary = switch_summary(rows)
+    if summary: lines.append('  ' + summary)
+    head = len(lines)
     for row in rows:
         kind = row['kind']
         if kind in ('play', 'player_exit', 'relay_switch', 'relay_rebase', 'relay_short_segments', 'relay_skip',
+                    'relay_switch_jump', 'relay_repeat', 'relay_lag',
                     'client_error', 'client_stall', 'client_start', 'screen', 'tv_link', 'web_play'):
             detail = ' '.join(f'{k}={v}' for k, v in row.items() if k not in ('t', 'run', 'kind'))
-            lines.append(f"{row['t'][5:19].replace('T', ' ')}  {kind:20} {detail}"[:240])
-    return '\n'.join(lines[-200:])
+            lines.append(f"{row['t'][5:19].replace('T', ' ')}  {kind:20} {detail}"[:320])
+    return '\n'.join(lines[:head] + lines[head:][-200:])  # the summary stays however long the list is

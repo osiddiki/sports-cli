@@ -201,8 +201,8 @@ class MergeTest(unittest.TestCase):
         def fetch(url, *args, **kwargs):
             if url.endswith('.m3u8'): return ('\n'.join(['#EXTM3U', '#EXT-X-TARGETDURATION:1', '#EXT-X-MEDIA-SEQUENCE:0'] +
                                        [f'#EXTINF:0.1,\nseg-{n:03d}.ts' for n in range(12)]) + '\n').encode()
-            # The primary's playlist keeps advancing, but each 0.1 s segment takes 0.15 s to arrive.
-            if 'primary' in url: relay.time.sleep(.15)
+            # The primary's playlist keeps advancing, but 0.3 s of segments fetched together take 0.5 s to arrive.
+            if 'primary' in url: relay.time.sleep(.5)
             return ts_with_pts(int(url[-6:-3]) * 9000)
         try:
             session = self.merged(fetch, server)
@@ -421,6 +421,7 @@ class MergeTest(unittest.TestCase):
         fetch = self.shared_clock_session(server, state, backup_offset=0)
         session = self.merged(fetch, server)
         session.RETURN_AFTER = 0
+        session.aligned.add(1)  # the background comparison found one clock
         with patch.object(relay, '_download', side_effect=fetch):
             session.pump()
             session.sources[0]['pace'] = [1.6]
@@ -433,6 +434,7 @@ class MergeTest(unittest.TestCase):
             session.last_switch = relay.time.monotonic() - 1000
             session.pump(session.steer())
             self.assertEqual((session.active, session.returns), (0, 1))
+            session.moves = []  # those switches were long ago too
             session.sources[0]['pace'] = [1.6]
             session.steer(); self.assertEqual(session.active, 1)
             session.pump()
@@ -489,6 +491,7 @@ class MergeTest(unittest.TestCase):
         self.addCleanup(server.close)
         fetch = self.shared_clock_session(server, {'down': False, 'newest': 10}, backup_offset=0)
         session = self.merged(fetch, server)
+        session.aligned.add(1)  # the background comparison found one clock
         session.sources[0]['pace'] = [1.6]
         session.steer()
         self.assertEqual(session.active, 1)
@@ -541,6 +544,7 @@ class MergeTest(unittest.TestCase):
                 patch.object(relay.Merged, 'HEDGE_MIN', 0.15), \
                 patch.object(relay.Merged, 'HEDGE_MAX', 0.25):
             session.pump()
+            session.aligned.add(1)  # the background comparison found one clock
             state.update(hang=True, newest=11)
             self.reload(session)
             started = relay.time.monotonic()

@@ -93,10 +93,16 @@ def pairs(found):
                 yield first, second
 
 
+try: HLS_OPTIONS = subprocess.run(['ffmpeg', '-hide_banner', '-h', 'demuxer=hls'], capture_output=True, text=True).stdout
+except OSError: HLS_OPTIONS = ''
+
+
 def record(url, headers, output, stop):
     header_text = ''.join(f'{k}: {v}\r\n' for k, v in headers.items() if k != 'User-Agent')
     cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-user_agent', headers.get('User-Agent', app.UA)]
     if header_text: cmd += ['-headers', header_text]
+    # Newer ffmpeg refuses playlists whose segments have unusual names, which left the recording empty.
+    if 'extension_picky' in HLS_OPTIONS: cmd += ['-extension_picky', '0']
     cmd += ['-allowed_extensions', 'ALL', '-i', url, '-vn', '-c:a', 'copy', '-f', 'mpegts', str(output)]
     # No inherited output: a recorder outliving this script must not hold a caller's pipe open.
     process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -178,10 +184,11 @@ def main():
             if cut['at'] is not None and source is session.sources[cut['victim']]: raise OSError('cut off by live_sync')
             return original_fetch(source, url, *a, **k)
         session.fetch = fetch
+        arrived = []  # when each output segment became available
         owner = {}  # output segment key -> source index that supplied it
         original_commit = session.timeline.commit
         def commit(index, segment, discontinuity, key, *a, **k):
-            owner[key] = index
+            owner[key] = index; arrived.append(time.monotonic())
             return original_commit(index, segment, discontinuity, key, *a, **k)
         session.timeline.commit = commit
         began, output, seen, cut_index, known_at_cut = time.monotonic(), [], set(), None, None
@@ -208,8 +215,11 @@ def main():
         recordings = {i: curve_of((work / f'{i}.ts').read_bytes() if (work / f'{i}.ts').exists() else b'') for i in range(2)}
         switches = [i for i in range(1, len(output)) if None not in (output[i - 1][2], output[i][2]) and output[i - 1][2] != output[i][2]]
         gaps = {}
+        ends = [t - began for t in arrived] + [args.seconds]
+        waits = [b - max(a, cut['at'] or 0) for a, b in zip(ends, ends[1:]) if b > (cut['at'] or 0)]
         result = {'pair': [primary['name'], backup['name']], 'relay_switches': session.switches,
-                  'offset_known_at_cut': known_at_cut, 'audio_offset_known_at_end': session.sync_shift(0, 1) is not None,
+                  'offset_known_at_cut': known_at_cut,
+                  'longest_wait_after_cut_s': round(max(waits, default=0), 1), 'recorded_s': [len(c) // audiosync.HZ for c in recordings.values()], 'audio_offset_known_at_end': session.sync_shift(0, 1) is not None,
                   'switches': [dict(measure_switch(output, i, recordings, gaps, args.window),
                                     after_cut=cut_index is not None and i >= cut_index) for i in switches]}
         print(result)
