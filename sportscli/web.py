@@ -826,7 +826,9 @@ def start(config, host='0.0.0.0', port=PORT):
             return webauth.is_loopback(self.client_address[0])
 
         def client_id(self):
-            forwarded = self.headers.get('CF-Connecting-IP', '').strip()
+            # Both tunnels put the address they saw last in X-Forwarded-For: Tailscale Funnel replaces the header,
+            # Cloudflare appends to it. Anything earlier, and CF-Connecting-IP through Funnel, is the visitor's own claim.
+            forwarded = ','.join(self.headers.get_all('X-Forwarded-For') or []).rpartition(',')[2].strip()
             if self.trusted_proxy() and forwarded:
                 try: return str(ipaddress.ip_address(forwarded))
                 except ValueError: pass

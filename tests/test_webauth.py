@@ -222,11 +222,18 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(response.status, 403)
 
     def test_lockout_over_http_uses_the_forwarded_client_only_from_the_proxy(self):
-        for _ in range(webauth.CLIENT_FREE_FAILURES): self.post_login('wrong', headers={'CF-Connecting-IP': '203.0.113.7'})
-        response, _ = self.post_login(PASSWORD, headers={'CF-Connecting-IP': '203.0.113.7'})
+        for _ in range(webauth.CLIENT_FREE_FAILURES): self.post_login('wrong', headers={'X-Forwarded-For': '203.0.113.7'})
+        response, _ = self.post_login(PASSWORD, headers={'X-Forwarded-For': '203.0.113.7'})
         self.assertEqual(response.status, 429); self.assertIn('Retry-After', response.headers)
-        response, _ = self.post_login(PASSWORD, headers={'CF-Connecting-IP': '203.0.113.8'})
+        response, _ = self.post_login(PASSWORD, headers={'X-Forwarded-For': '203.0.113.8'})
         self.assertEqual(response.status, 303)
+
+    def test_a_visitor_cannot_dodge_the_lockout_with_made_up_addresses(self):
+        def claims(n, seen='203.0.113.7'):
+            return {'CF-Connecting-IP': f'198.51.100.{n}', 'X-Forwarded-For': f'198.51.100.{n}, {seen}'}
+        for n in range(webauth.CLIENT_FREE_FAILURES): self.post_login('wrong', headers=claims(n))
+        self.assertEqual(self.post_login(PASSWORD, headers=claims(99))[0].status, 429)
+        self.assertEqual(self.post_login(PASSWORD, headers=claims(99, '203.0.113.8'))[0].status, 303)
 
     def test_cross_origin_and_plain_http_posts_are_refused(self):
         self.assertEqual(self.post_login(PASSWORD, headers={'Origin': 'https://evil.example'})[0].status, 403)
